@@ -928,6 +928,10 @@ class RhelBackend(Backend):
                       re.M)
         return int(m.group(1)) if m else None
 
+    def no_network_note(self):
+        return ("--no-network: ip= is not managed here; the initramfs has no "
+                "network unless rd.neednet=1 ip=... is on the kernel command line")
+
     def configured_cmdline(self):
         text = _read_text(self.CONF) or ""
         m = re.search(r"(ip=[^\"'\s]+)", text)
@@ -999,8 +1003,11 @@ class DebianBackend(Backend):
         return rc == 0 and "install ok installed" in so
 
     def install_packages(self, packages):
+        # --no-remove: apt must never resolve this by removing something.
+        # dropbear-initramfs depends on initramfs-tools, which conflicts with
+        # dracut; without the flag "-y" would swap the initramfs generator.
         return self.runner.run(
-            ["apt-get", "-y", "install"] + packages,
+            ["apt-get", "-y", "--no-remove", "install"] + packages,
             desc="install %s" % ", ".join(packages),
             env={"DEBIAN_FRONTEND": "noninteractive"})
 
@@ -1045,13 +1052,26 @@ class DebianBackend(Backend):
                         "generated on install / update-initramfs"))
         return out
 
+    def _conf_file(self):
+        """The file the dropbear hook copies into the image: `dropbear.conf`
+        in the current layout, `config` in the old one (Debian 11, Ubuntu
+        20.04 and older). Options written to the other name are ignored."""
+        d = self._conf_dir()
+        return os.path.join(d, "config" if d == self.OLD_DIR else "dropbear.conf")
+
     def configure_network(self, ip_param, port):
-        # 1. Dropbear options (port, no local shell forwarding, idle timeout).
+        # 1. Dropbear options: -I idle timeout, -j/-k no port forwarding,
+        #    -p port, -s no password logins. The file is a conffile of the
+        #    package with other settings in it (IFDOWN, the shutdown
+        #    timeout), so only this one variable is changed.
         d = self._conf_dir()
         self.runner.ensure_dir(d, mode=0o755)
-        conf = os.path.join(d, "dropbear.conf")
-        opts = 'DROPBEAR_OPTIONS="-I 600 -j -k -p %d -s"' % port
-        body = ("# Managed by %s %s\n" % (PROG, VERSION)) + opts
+        conf = self._conf_file()
+        state, text = read_state(conf)
+        if state != "ok":
+            text = "# Options for dropbear inside the initramfs (%s).\n" % PROG
+        body = set_shell_var(text, "DROPBEAR_OPTIONS",
+                             'DROPBEAR_OPTIONS="-I 600 -j -k -p %d -s"' % port)
         self.runner.write_file(conf, body, mode=0o644, desc="dropbear options")
         # 2. ip= on the kernel command line, via a grub.d drop-in (sourced by
         #    grub-mkconfig on Debian/Ubuntu), then regenerate grub.cfg.
@@ -1076,6 +1096,16 @@ class DebianBackend(Backend):
         text = _read_text(self.GRUB_DROPIN) or ""
         m = re.search(r"(ip=[^\"'\s]+)", text)
         return m.group(1) if m else None
+
+    def configured_port(self):
+        """The port set for dropbear in the initramfs, or None if unset."""
+        m = re.search(r'^[ \t]*DROPBEAR_OPTIONS=.*?-p[ \t]*(\d+)',
+                      _read_text(self._conf_file()) or "", re.M)
+        return int(m.group(1)) if m else None
+
+    def no_network_note(self):
+        return ("--no-network: ip= is not managed here; without it on the kernel "
+                "command line the initramfs uses DHCP on every interface")
 
     def rebuild_initramfs(self):
         return self.runner.run(["update-initramfs", "-u", "-k", "all"],
@@ -1364,8 +1394,7 @@ def run_install(backend, runner, reporter, os_info, args):
         reporter.warn("interface %s does not exist on the running system; check "
                       "the name (it is normally the same in the initramfs)" % interface)
     if ip_param is None:
-        reporter.warn("--no-network: boot networking is left as it is; the "
-                      "initramfs is only reachable if it is configured elsewhere")
+        reporter.warn(backend.no_network_note())
 
     # Preflight: LUKS present?
     luks, detail = detect_luks(runner)

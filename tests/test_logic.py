@@ -482,6 +482,46 @@ class DebianBackendTests(unittest.TestCase):
                       wmap["/etc/default/grub.d/99-luks-ssh-unlock.cfg"])
         self.assertIn("update-grub", runner.flat_runs())
 
+    def test_old_layout_uses_the_file_name_the_hook_reads(self):
+        # Debian 11 / Ubuntu 20.04: /etc/dropbear-initramfs/config, not dropbear.conf
+        b, runner = self._backend()
+        b._conf_dir = lambda: b.OLD_DIR
+        with mock.patch.object(luks, "read_state", return_value=("missing", None)):
+            b.configure_network(None, 2222)
+        self.assertEqual(list(runner.write_map()), ["/etc/dropbear-initramfs/config"])
+        b._conf_dir = lambda: b.NEW_DIR
+        self.assertEqual(b._conf_file(), "/etc/dropbear/initramfs/dropbear.conf")
+
+    def test_other_dropbear_settings_survive(self):
+        b, runner = self._backend()
+        b._conf_dir = lambda: b.NEW_DIR
+        shipped = ('#\n# Command line options to pass to dropbear(8)\n#\n'
+                   '#DROPBEAR_OPTIONS=""\n\nIFDOWN="none"\n'
+                   'DROPBEAR_SHUTDOWN_TIMEOUT=120\n')
+        with mock.patch.object(luks, "read_state", return_value=("ok", shipped)):
+            b.configure_network(None, 2200)
+        content = runner.write_map()["/etc/dropbear/initramfs/dropbear.conf"]
+        self.assertTrue(content.startswith(shipped))
+        self.assertIn('IFDOWN="none"', content)
+        self.assertEqual(content.count("DROPBEAR_OPTIONS="), 2)  # the comment + ours
+        self.assertTrue(content.rstrip().endswith('DROPBEAR_OPTIONS="-I 600 -j -k -p 2200 -s"'))
+
+    def test_changing_the_port_replaces_the_old_line(self):
+        b, runner = self._backend()
+        b._conf_dir = lambda: b.NEW_DIR
+        current = 'IFDOWN="*"\nDROPBEAR_OPTIONS="-I 600 -j -k -p 2222 -s"\n'
+        with mock.patch.object(luks, "read_state", return_value=("ok", current)):
+            self.assertEqual(b.configured_port(), 2222)
+            b.configure_network(None, 4022)
+        self.assertEqual(runner.write_map()["/etc/dropbear/initramfs/dropbear.conf"],
+                         'IFDOWN="*"\nDROPBEAR_OPTIONS="-I 600 -j -k -p 4022 -s"\n')
+
+    def test_no_network_note_mentions_the_dhcp_default(self):
+        b, _ = self._backend()
+        self.assertIn("DHCP", b.no_network_note())
+        rhel = luks.RhelBackend(os_info("almalinux", "rhel"), b.runner, b.reporter)
+        self.assertIn("rd.neednet=1", rhel.no_network_note())
+
     def test_configure_network_grub_mkconfig_fallback(self):
         # update-grub absent -> grub-mkconfig fallback
         b, runner = self._backend()  # read default 127 -> update-grub not found
@@ -507,7 +547,9 @@ class DebianBackendTests(unittest.TestCase):
             rc = luks.run_install(b, runner, rep, b.os, args)
         self.assertEqual(rc, 0)
         flat = runner.flat_runs()
-        self.assertTrue(any(c.startswith("apt-get -y install") for c in flat), flat)
+        # apt may install, never remove (no silent swap of the initramfs generator)
+        self.assertIn("apt-get -y --no-remove install dropbear-initramfs "
+                      "cryptsetup-initramfs", flat)
         self.assertIn("update-initramfs -u -k all", flat)
         self.assertIn("update-grub", flat)
         wpaths = set(runner.write_map())
