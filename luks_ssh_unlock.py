@@ -1,0 +1,1146 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""
+luks-ssh-unlock - audit and configure remote LUKS unlocking over SSH in the
+initramfs, on RHEL-family and Debian-family Linux systems.
+
+This is ordinary headless-server administration. When a machine with an
+encrypted root (or other boot-critical) volume reboots, someone must type the
+LUKS passphrase before the system can continue. This tool puts a minimal SSH
+server into the initramfs so an operator can connect over the network and enter
+that passphrase, instead of needing physical console access.
+
+It uses each distribution's *native* mechanism rather than forcing one tool
+everywhere (forcing dracut onto Ubuntu is exactly what broke earlier kits):
+
+    RHEL family (RHEL, AlmaLinux, Rocky, CentOS Stream, Fedora, Oracle Linux):
+        dracut + dracut-sshd            -> OpenSSH server inside the initramfs
+    Debian family (Debian, Ubuntu, Mint, Pop!_OS, ...):
+        initramfs-tools + dropbear-initramfs + cryptsetup-initramfs
+
+Design principles
+-----------------
+* `audit` is strictly read-only.
+* `install` is a dry-run by default; nothing is changed without `--apply`.
+* Every edited file is backed up first, and every change is idempotent.
+* A dedicated unlock key is used (never /root/.ssh/authorized_keys, which would
+  also grant root SSH to the running system).
+* A dedicated initramfs host key is used where the backend allows it, so the
+  system's private host keys are not copied into the unencrypted /boot.
+* Host-key verification is never disabled. The tool prints the initramfs host
+  key fingerprint so the operator can pin it.
+* Checks on the generated image are done by parsing command output in Python,
+  never `echo "$x" | grep -q` (which reports false misses under `set -o
+  pipefail`).
+
+No OS tests
+-----------
+This script was written without being run against a live install. Run `audit`
+first, then `install` (dry-run) to review the plan, and validate in a VM or on
+a snapshot before using it on a machine you cannot reach at the console.
+
+Requires Python 3.6+ (standard library only).
+"""
+
+import argparse
+import datetime
+import glob
+import ipaddress
+import json
+import os
+import re
+import subprocess
+import sys
+from enum import IntEnum
+
+if sys.version_info < (3, 6):
+    sys.stderr.write("luks-ssh-unlock requires Python 3.6 or newer\n")
+    sys.exit(1)
+
+PROG = "luks-ssh-unlock"
+VERSION = "1.0.0"
+DEFAULT_PORT = 2222
+
+# RHEL-family and Debian-family distribution IDs (from /etc/os-release ID / ID_LIKE)
+RHEL_IDS = {
+    "rhel", "redhat", "centos", "almalinux", "rocky", "fedora",
+    "ol", "oracle", "scientific", "cloudlinux",
+}
+DEB_IDS = {
+    "debian", "ubuntu", "linuxmint", "pop", "elementary", "neon",
+    "devuan", "raspbian", "kali", "zorin",
+}
+
+
+# --------------------------------------------------------------------------- #
+# Severity / findings
+# --------------------------------------------------------------------------- #
+class Severity(IntEnum):
+    OK = 0
+    INFO = 1
+    WARN = 2
+    HIGH = 3
+    CRIT = 4
+
+
+SEV_LABEL = {
+    Severity.OK: "OK",
+    Severity.INFO: "INFO",
+    Severity.WARN: "WARN",
+    Severity.HIGH: "HIGH",
+    Severity.CRIT: "CRIT",
+}
+
+
+class Finding(object):
+    __slots__ = ("check", "severity", "title", "detail", "fix")
+
+    def __init__(self, check, severity, title, detail="", fix=""):
+        self.check = check
+        self.severity = severity
+        self.title = title
+        self.detail = detail
+        self.fix = fix
+
+    def as_dict(self):
+        return {
+            "check": self.check,
+            "severity": SEV_LABEL[self.severity].lower(),
+            "title": self.title,
+            "detail": self.detail,
+            "fix": self.fix,
+        }
+
+
+# --------------------------------------------------------------------------- #
+# Terminal output
+# --------------------------------------------------------------------------- #
+class Reporter(object):
+    _CODES = {
+        "reset": "\033[0m", "bold": "\033[1m", "dim": "\033[2m",
+        "red": "\033[31m", "green": "\033[32m", "yellow": "\033[33m",
+        "blue": "\033[34m", "cyan": "\033[36m", "grey": "\033[90m",
+    }
+    _SEV_COLOR = {
+        Severity.OK: "green", Severity.INFO: "cyan", Severity.WARN: "yellow",
+        Severity.HIGH: "red", Severity.CRIT: "red",
+    }
+
+    def __init__(self, use_color=True, verbose=False, stream=None):
+        self.stream = stream or sys.stdout
+        self.verbose = verbose
+        env_no_color = os.environ.get("NO_COLOR") is not None
+        self.color = bool(use_color) and not env_no_color and self.stream.isatty()
+
+    def _c(self, text, *names):
+        if not self.color:
+            return text
+        pre = "".join(self._CODES[n] for n in names)
+        return pre + text + self._CODES["reset"]
+
+    def out(self, text=""):
+        self.stream.write(text + "\n")
+
+    def section(self, title):
+        self.out("")
+        self.out(self._c(title, "bold"))
+        self.out(self._c("-" * len(title), "dim"))
+
+    def step(self, text):
+        self.out(self._c("==> ", "blue", "bold") + text)
+
+    def ok(self, text):
+        self.out(self._c("  ok  ", "green") + text)
+
+    def warn(self, text):
+        self.out(self._c(" warn ", "yellow") + text)
+
+    def err(self, text):
+        self.out(self._c(" fail ", "red") + text)
+
+    def dry(self, text):
+        self.out(self._c("[dry-run] ", "cyan") + "would " + text)
+
+    def cmd(self, argv):
+        if self.verbose:
+            self.out(self._c("  $ " + " ".join(argv), "grey"))
+
+    def finding(self, f):
+        tag = self._c(" %-4s " % SEV_LABEL[f.severity], self._SEV_COLOR[f.severity])
+        self.out("%s %s" % (tag, f.title))
+        if f.detail:
+            for line in f.detail.splitlines():
+                self.out("        " + line)
+        if f.fix:
+            self.out("        " + self._c("fix: ", "dim") + f.fix)
+
+
+# --------------------------------------------------------------------------- #
+# Command / file operations (dry-run aware)
+# --------------------------------------------------------------------------- #
+class OpError(Exception):
+    pass
+
+
+class Runner(object):
+    """Runs read operations always; gates mutating operations behind `apply`."""
+
+    def __init__(self, reporter, apply=False):
+        self.reporter = reporter
+        self.apply = apply
+
+    # -- reads: always executed -------------------------------------------- #
+    def read(self, argv):
+        """Run a read-only command. Returns (rc, stdout, stderr); rc=127 if the
+        binary is missing, rc=126 on permission error."""
+        self.reporter.cmd(argv)
+        try:
+            p = subprocess.run(
+                argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                universal_newlines=True,
+            )
+            return p.returncode, p.stdout, p.stderr
+        except FileNotFoundError:
+            return 127, "", "command not found: %s" % argv[0]
+        except PermissionError as exc:
+            return 126, "", str(exc)
+
+    # -- mutations: gated by apply ----------------------------------------- #
+    def run(self, argv, desc=None, env=None):
+        label = desc or " ".join(argv)
+        if not self.apply:
+            self.reporter.dry("run: " + label)
+            return True
+        self.reporter.cmd(argv)
+        runenv = dict(os.environ)
+        if env:
+            runenv.update(env)
+        try:
+            p = subprocess.run(
+                argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                universal_newlines=True, env=runenv,
+            )
+        except FileNotFoundError:
+            raise OpError("command not found: %s" % argv[0])
+        if p.returncode != 0:
+            tail = (p.stdout or "").strip().splitlines()[-8:]
+            raise OpError("command failed (rc=%d): %s\n%s"
+                          % (p.returncode, label, "\n".join(tail)))
+        self.reporter.ok(label)
+        return True
+
+    def ensure_dir(self, path, mode=0o755, desc=None):
+        if os.path.isdir(path):
+            if self.apply:
+                try:
+                    os.chmod(path, mode)
+                except OSError:
+                    pass
+            return True
+        if not self.apply:
+            self.reporter.dry("create directory %s (mode %s)" % (path, oct(mode)))
+            return True
+        os.makedirs(path, mode=mode, exist_ok=True)
+        os.chmod(path, mode)
+        self.reporter.ok("created %s" % (desc or path))
+        return True
+
+    def write_file(self, path, content, mode=0o644, desc=None):
+        if not content.endswith("\n"):
+            content += "\n"
+        data = content.encode("utf-8")
+        if not self.apply:
+            existing = _read_text(path)
+            if existing is not None and existing == content:
+                self.reporter.dry("leave %s unchanged (already current)" % path)
+            else:
+                verb = "update" if existing is not None else "create"
+                self.reporter.dry("%s %s (%d bytes, mode %s)"
+                                  % (verb, path, len(data), oct(mode)))
+            return True
+        parent = os.path.dirname(path)
+        if parent and not os.path.isdir(parent):
+            os.makedirs(parent, exist_ok=True)
+        backup = _backup_file(path)
+        tmp = path + ".luksssh.tmp"
+        with open(tmp, "wb") as fh:
+            fh.write(data)
+        os.chmod(tmp, mode)
+        os.replace(tmp, path)
+        msg = "wrote %s" % (desc or path)
+        if backup:
+            msg += " (backup: %s)" % backup
+        self.reporter.ok(msg)
+        return True
+
+
+# --------------------------------------------------------------------------- #
+# Small helpers
+# --------------------------------------------------------------------------- #
+def _read_text(path):
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as fh:
+            return fh.read()
+    except (OSError, IOError):
+        return None
+
+
+def _backup_file(path):
+    if not os.path.exists(path):
+        return None
+    stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+    backup = "%s.bak-%s" % (path, stamp)
+    try:
+        with open(path, "rb") as src, open(backup, "wb") as dst:
+            dst.write(src.read())
+        return backup
+    except (OSError, IOError):
+        return None
+
+
+def parse_os_release(path="/etc/os-release"):
+    data = {}
+    text = _read_text(path) or ""
+    for line in text.splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        val = val.strip().strip('"').strip("'")
+        data[key.strip()] = val
+    return data
+
+
+def cidr_to_netmask(prefix):
+    net = ipaddress.ip_network("0.0.0.0/%d" % int(prefix), strict=False)
+    return str(net.netmask)
+
+
+def build_ip_cmdline(iface_addr, gateway, interface, dhcp):
+    """Build the kernel `ip=` parameter.
+
+    Format: ip=<client>:<server>:<gw>:<netmask>:<hostname>:<device>:<autoconf>
+    (identical for dracut and initramfs-tools).
+    """
+    if dhcp:
+        if interface:
+            return "ip=:::::%s:dhcp" % interface
+        return "ip=dhcp"
+    client = str(iface_addr.ip)
+    netmask = str(iface_addr.network.netmask)
+    fields = [client, "", gateway or "", netmask, "", interface or "", "none"]
+    return "ip=" + ":".join(fields)
+
+
+_PUBKEY_TYPES = (
+    "ssh-ed25519", "ssh-rsa", "ssh-dss",
+    "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521",
+    "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com",
+)
+
+
+def validate_pubkey(text):
+    """Return a cleaned single-line public key, or None if it is not one."""
+    for raw in text.strip().splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] in _PUBKEY_TYPES:
+            # base64 blob sanity check
+            if re.match(r"^[A-Za-z0-9+/]+=*$", parts[1]):
+                return line
+    return None
+
+
+def file_mode(path):
+    try:
+        return os.stat(path).st_mode & 0o777
+    except OSError:
+        return None
+
+
+# --------------------------------------------------------------------------- #
+# OS detection
+# --------------------------------------------------------------------------- #
+class OsInfo(object):
+    def __init__(self, osr):
+        self.id = (osr.get("ID") or "").lower()
+        self.id_like = (osr.get("ID_LIKE") or "").lower().split()
+        self.version_id = osr.get("VERSION_ID") or ""
+        self.pretty = osr.get("PRETTY_NAME") or self.id or "unknown"
+        self.family = self._family()
+
+    def _family(self):
+        ids = {self.id} | set(self.id_like)
+        if ids & RHEL_IDS:
+            return "rhel"
+        if ids & DEB_IDS:
+            return "debian"
+        return "unknown"
+
+
+# --------------------------------------------------------------------------- #
+# Backends
+# --------------------------------------------------------------------------- #
+class Backend(object):
+    family = ""
+    pretty = ""
+
+    def __init__(self, os_info, runner, reporter):
+        self.os = os_info
+        self.runner = runner
+        self.reporter = reporter
+
+    # -- packages (reads) -------------------------------------------------- #
+    def required_packages(self):
+        raise NotImplementedError
+
+    def package_installed(self, name):
+        raise NotImplementedError
+
+    def missing_packages(self):
+        return [p for p in self.required_packages() if not self.package_installed(p)]
+
+    def install_packages(self, packages):
+        raise NotImplementedError
+
+    # -- key material ------------------------------------------------------ #
+    def authorized_keys_path(self):
+        raise NotImplementedError
+
+    def write_authorized_keys(self, pubkey):
+        raise NotImplementedError
+
+    def ensure_host_key(self):
+        """Ensure a dedicated initramfs host key exists. Returns a note str."""
+        raise NotImplementedError
+
+    def host_key_fingerprints(self):
+        """Return list of (label, fingerprint-or-status)."""
+        raise NotImplementedError
+
+    def uses_dedicated_host_key(self):
+        raise NotImplementedError
+
+    # -- network / cmdline ------------------------------------------------- #
+    def configure_network(self, ip_param, port):
+        raise NotImplementedError
+
+    def configured_cmdline(self):
+        """Return the ip= string already configured by us, or None (read)."""
+        raise NotImplementedError
+
+    # -- initramfs --------------------------------------------------------- #
+    def rebuild_initramfs(self):
+        raise NotImplementedError
+
+    def initramfs_path(self):
+        raise NotImplementedError
+
+    def inspect_initramfs(self):
+        """Return (ok, entries) where entries is a list of matched paths, or
+        (None, reason) if the image could not be read."""
+        raise NotImplementedError
+
+    # -- post-install hint ------------------------------------------------- #
+    def connect_hint(self, port):
+        raise NotImplementedError
+
+
+class RhelBackend(Backend):
+    family = "rhel"
+    pretty = "dracut + dracut-sshd (OpenSSH in initramfs)"
+
+    AUTH_KEYS = "/etc/dracut-sshd/authorized_keys"
+    HOST_KEY = "/etc/ssh/dracut_ssh_host_ed25519_key"
+    CONF = "/etc/dracut.conf.d/60-luks-ssh-unlock.conf"
+    MODULES_DIR = "/usr/lib/dracut/modules.d"
+
+    def _pkg_mgr(self):
+        for mgr in ("dnf", "yum"):
+            rc, _, _ = self.runner.read([mgr, "--version"])
+            if rc == 0:
+                return mgr
+        return "dnf"
+
+    def required_packages(self):
+        return ["dracut-sshd"]
+
+    def package_installed(self, name):
+        rc, _, _ = self.runner.read(["rpm", "-q", name])
+        return rc == 0
+
+    def install_packages(self, packages):
+        mgr = self._pkg_mgr()
+        return self.runner.run([mgr, "-y", "install"] + packages,
+                               desc="install %s" % ", ".join(packages))
+
+    def authorized_keys_path(self):
+        return self.AUTH_KEYS
+
+    def write_authorized_keys(self, pubkey):
+        self.runner.ensure_dir("/etc/dracut-sshd", mode=0o755)
+        return self.runner.write_file(self.AUTH_KEYS, pubkey, mode=0o600,
+                                      desc="dedicated unlock key")
+
+    def ensure_host_key(self):
+        if os.path.exists(self.HOST_KEY):
+            return "dedicated initramfs host key already present: %s" % self.HOST_KEY
+        self.runner.run(
+            ["ssh-keygen", "-t", "ed25519", "-N", "", "-C",
+             "luks-ssh-unlock initramfs host key", "-f", self.HOST_KEY],
+            desc="generate dedicated initramfs host key (%s)" % self.HOST_KEY,
+        )
+        return ("dracut-sshd uses /etc/ssh/dracut_ssh_host_*_key when present, "
+                "so the system host keys stay out of the initramfs")
+
+    def uses_dedicated_host_key(self):
+        return os.path.exists(self.HOST_KEY)
+
+    def host_key_fingerprints(self):
+        out = []
+        pub = self.HOST_KEY + ".pub"
+        if os.path.exists(pub):
+            rc, so, _ = self.runner.read(["ssh-keygen", "-lf", pub])
+            out.append(("initramfs (dedicated)", so.strip() if rc == 0 else "unreadable"))
+        else:
+            out.append(("initramfs (dedicated)", "not yet generated"))
+            sys_pub = "/etc/ssh/ssh_host_ed25519_key.pub"
+            if os.path.exists(sys_pub):
+                rc, so, _ = self.runner.read(["ssh-keygen", "-lf", sys_pub])
+                out.append(("system host key (would be reused until dedicated key exists)",
+                            so.strip() if rc == 0 else "unreadable"))
+        return out
+
+    def _network_module(self):
+        """Pick a network dracut module that actually exists, so we never add a
+        module dracut cannot find (which makes dracut exit 1)."""
+        candidates = [
+            ("network-manager", "*network-manager"),
+            ("systemd-networkd", "*systemd-networkd"),
+            ("network", "*network"),
+        ]
+        for name, pattern in candidates:
+            if glob.glob(os.path.join(self.MODULES_DIR, pattern)):
+                if name == "systemd-networkd" and not os.path.exists(
+                        "/usr/lib/systemd/systemd-networkd"):
+                    # module dir exists but the binary does not -> would fail
+                    continue
+                return name
+        return None
+
+    def _sshd_module(self):
+        for d in glob.glob(os.path.join(self.MODULES_DIR, "*sshd")):
+            base = os.path.basename(d)
+            return re.sub(r"^\d+", "", base)  # "46sshd" -> "sshd"
+        return None
+
+    def configure_network(self, ip_param, port):
+        lines = [
+            "# Managed by %s %s - remote LUKS unlock over SSH." % (PROG, VERSION),
+            "# Remove this file and rebuild the initramfs to undo.",
+        ]
+        sshd_mod = self._sshd_module()
+        net_mod = self._network_module()
+        if sshd_mod:
+            lines.append('add_dracutmodules+=" %s "' % sshd_mod)
+        if net_mod:
+            lines.append('add_dracutmodules+=" %s "' % net_mod)
+        else:
+            self.reporter.warn(
+                "no usable dracut network module found; the initramfs may not "
+                "bring up networking. Install NetworkManager-based dracut support.")
+        if ip_param:
+            lines.append('kernel_cmdline="rd.neednet=1 %s"' % ip_param)
+        return self.runner.write_file(self.CONF, "\n".join(lines), mode=0o644,
+                                      desc="dracut config")
+
+    def configured_cmdline(self):
+        text = _read_text(self.CONF) or ""
+        m = re.search(r"(ip=[^\"'\s]+)", text)
+        return m.group(1) if m else None
+
+    def rebuild_initramfs(self):
+        return self.runner.run(["dracut", "--force", "--regenerate-all"],
+                               desc="rebuild all initramfs images (dracut)")
+
+    def initramfs_path(self):
+        rel = os.uname()[2]
+        path = "/boot/initramfs-%s.img" % rel
+        if os.path.exists(path):
+            return path
+        hits = sorted(glob.glob("/boot/initramfs-*.img"))
+        return hits[-1] if hits else path
+
+    def inspect_initramfs(self):
+        path = self.initramfs_path()
+        if not os.path.exists(path):
+            return None, "initramfs image not found: %s" % path
+        rc, so, se = self.runner.read(["lsinitrd", path])
+        if rc == 127:
+            return None, "lsinitrd not available"
+        if rc == 126 or (rc != 0 and "permission" in se.lower()):
+            return None, "cannot read %s (run as root)" % path
+        if rc != 0:
+            return None, "lsinitrd failed: %s" % se.strip()
+        wanted = {"sshd": "usr/sbin/sshd", "authorized_keys": "authorized_keys",
+                  "dracut host key": "dracut_ssh_host_"}
+        found = {}
+        for label, needle in wanted.items():
+            found[label] = any(needle in line for line in so.splitlines())
+        return found, path
+
+    def connect_hint(self, port):
+        return (
+            "After reboot, connect and you will be prompted for the passphrase:\n"
+            "  ssh -p %d root@<server-ip>\n"
+            "(dracut-sshd runs the systemd ask-password agent on login.)" % port)
+
+
+class DebianBackend(Backend):
+    family = "debian"
+    pretty = "initramfs-tools + dropbear-initramfs (Dropbear in initramfs)"
+
+    NEW_DIR = "/etc/dropbear/initramfs"
+    OLD_DIR = "/etc/dropbear-initramfs"
+    GRUB_DROPIN = "/etc/default/grub.d/99-luks-ssh-unlock.cfg"
+
+    def _conf_dir(self):
+        if os.path.isdir(self.NEW_DIR):
+            return self.NEW_DIR
+        if os.path.isdir(self.OLD_DIR):
+            return self.OLD_DIR
+        return self.NEW_DIR  # package not installed yet; use current path
+
+    def required_packages(self):
+        return ["dropbear-initramfs", "cryptsetup-initramfs"]
+
+    def package_installed(self, name):
+        rc, so, _ = self.runner.read(
+            ["dpkg-query", "-W", "-f=${Status}", name])
+        return rc == 0 and "install ok installed" in so
+
+    def install_packages(self, packages):
+        return self.runner.run(
+            ["apt-get", "-y", "install"] + packages,
+            desc="install %s" % ", ".join(packages),
+            env={"DEBIAN_FRONTEND": "noninteractive"})
+
+    def authorized_keys_path(self):
+        return os.path.join(self._conf_dir(), "authorized_keys")
+
+    def write_authorized_keys(self, pubkey):
+        d = self._conf_dir()
+        self.runner.ensure_dir(d, mode=0o755)
+        return self.runner.write_file(
+            os.path.join(d, "authorized_keys"), pubkey, mode=0o600,
+            desc="dedicated unlock key")
+
+    def ensure_host_key(self):
+        # dropbear-initramfs generates and manages its own host keys, separate
+        # from the system's. Nothing to do; they never touch the system keys.
+        return ("dropbear-initramfs manages its own host keys under %s; the "
+                "system host keys are not involved" % self._conf_dir())
+
+    def uses_dedicated_host_key(self):
+        return True  # inherent to dropbear-initramfs
+
+    def host_key_fingerprints(self):
+        out = []
+        d = self._conf_dir()
+        for keyname, label in (("dropbear_ed25519_host_key", "ed25519"),
+                               ("dropbear_rsa_host_key", "rsa"),
+                               ("dropbear_ecdsa_host_key", "ecdsa")):
+            path = os.path.join(d, keyname)
+            if not os.path.exists(path):
+                continue
+            rc, so, _ = self.runner.read(["dropbearkey", "-y", "-f", path])
+            fp = "unreadable"
+            if rc == 0:
+                for line in so.splitlines():
+                    if "Fingerprint" in line:
+                        fp = line.strip()
+                        break
+            out.append(("initramfs dropbear %s" % label, fp))
+        if not out:
+            out.append(("initramfs dropbear host keys",
+                        "generated on install / update-initramfs"))
+        return out
+
+    def configure_network(self, ip_param, port):
+        # 1. Dropbear options (port, no local shell forwarding, idle timeout).
+        d = self._conf_dir()
+        self.runner.ensure_dir(d, mode=0o755)
+        conf = os.path.join(d, "dropbear.conf")
+        opts = 'DROPBEAR_OPTIONS="-I 600 -j -k -p %d -s"' % port
+        body = ("# Managed by %s %s\n" % (PROG, VERSION)) + opts
+        self.runner.write_file(conf, body, mode=0o644, desc="dropbear options")
+        # 2. ip= on the kernel command line, via a grub.d drop-in (sourced by
+        #    grub-mkconfig on Debian/Ubuntu), then regenerate grub.cfg.
+        if ip_param:
+            dropin = ('# Managed by %s %s\n'
+                      'GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX %s"\n'
+                      % (PROG, VERSION, ip_param))
+            self.runner.write_file(self.GRUB_DROPIN, dropin, mode=0o644,
+                                   desc="kernel ip= drop-in")
+            self._update_grub()
+        return True
+
+    def _update_grub(self):
+        rc, _, _ = self.runner.read(["sh", "-c", "command -v update-grub"])
+        if rc == 0:
+            return self.runner.run(["update-grub"], desc="regenerate grub.cfg")
+        return self.runner.run(
+            ["grub-mkconfig", "-o", "/boot/grub/grub.cfg"],
+            desc="regenerate grub.cfg")
+
+    def configured_cmdline(self):
+        text = _read_text(self.GRUB_DROPIN) or ""
+        m = re.search(r"(ip=[^\"'\s]+)", text)
+        return m.group(1) if m else None
+
+    def rebuild_initramfs(self):
+        return self.runner.run(["update-initramfs", "-u", "-k", "all"],
+                               desc="rebuild initramfs (update-initramfs)")
+
+    def initramfs_path(self):
+        rel = os.uname()[2]
+        path = "/boot/initrd.img-%s" % rel
+        if os.path.exists(path):
+            return path
+        hits = sorted(glob.glob("/boot/initrd.img-*"))
+        return hits[-1] if hits else path
+
+    def inspect_initramfs(self):
+        path = self.initramfs_path()
+        if not os.path.exists(path):
+            return None, "initramfs image not found: %s" % path
+        rc, so, se = self.runner.read(["lsinitramfs", path])
+        if rc == 127:
+            return None, "lsinitramfs not available"
+        if rc == 126 or (rc != 0 and "permission" in se.lower()):
+            return None, "cannot read %s (run as root)" % path
+        if rc != 0:
+            return None, "lsinitramfs failed: %s" % se.strip()
+        wanted = {"dropbear": "dropbear", "authorized_keys": "authorized_keys",
+                  "cryptroot-unlock": "cryptroot-unlock"}
+        found = {}
+        for label, needle in wanted.items():
+            found[label] = any(needle in line for line in so.splitlines())
+        return found, path
+
+    def connect_hint(self, port):
+        return (
+            "After reboot, connect and run the unlock helper:\n"
+            "  ssh -p %d root@<server-ip>\n"
+            "  # at the dropbear prompt:\n"
+            "  cryptroot-unlock" % port)
+
+
+def make_backend(os_info, runner, reporter):
+    if os_info.family == "rhel":
+        return RhelBackend(os_info, runner, reporter)
+    if os_info.family == "debian":
+        return DebianBackend(os_info, runner, reporter)
+    return None
+
+
+# --------------------------------------------------------------------------- #
+# Shared system facts (read-only)
+# --------------------------------------------------------------------------- #
+def detect_luks(runner):
+    """Return (present, detail)."""
+    entries = []
+    crypttab = _read_text("/etc/crypttab") or ""
+    for line in crypttab.splitlines():
+        line = line.strip()
+        if line and not line.startswith("#"):
+            entries.append(line.split()[0])
+    rc, so, _ = runner.read(["lsblk", "-rno", "FSTYPE"])
+    has_blk = rc == 0 and "crypto_LUKS" in so
+    if entries:
+        return True, "crypttab targets: %s" % ", ".join(entries)
+    if has_blk:
+        return True, "crypto_LUKS device present (not in /etc/crypttab)"
+    return False, "no LUKS device found in /etc/crypttab or lsblk"
+
+
+def is_root():
+    return hasattr(os, "geteuid") and os.geteuid() == 0
+
+
+# --------------------------------------------------------------------------- #
+# audit
+# --------------------------------------------------------------------------- #
+def run_audit(backend, runner, reporter, os_info, as_json=False):
+    findings = []
+
+    def add(check, sev, title, detail="", fix=""):
+        findings.append(Finding(check, sev, title, detail, fix))
+
+    # Environment
+    add("os", Severity.INFO, "Detected %s" % os_info.pretty,
+        "family=%s  backend=%s" % (os_info.family, backend.pretty))
+    if not is_root():
+        add("privs", Severity.INFO, "Running without root",
+            "Some checks (initramfs contents, 0600 key files) need root.",
+            "re-run with sudo for a complete audit")
+
+    # LUKS
+    luks, detail = detect_luks(runner)
+    if luks:
+        add("luks", Severity.OK, "LUKS volume detected", detail)
+    else:
+        add("luks", Severity.WARN, "No LUKS volume detected", detail,
+            "remote unlock is only useful on a machine with encrypted storage")
+
+    # Packages
+    missing = backend.missing_packages()
+    if not missing:
+        add("packages", Severity.OK, "Required packages installed",
+            ", ".join(backend.required_packages()))
+    else:
+        add("packages", Severity.WARN, "Missing packages: %s" % ", ".join(missing),
+            "required: %s" % ", ".join(backend.required_packages()),
+            "run: %s install" % PROG)
+
+    # Authorized keys
+    akpath = backend.authorized_keys_path()
+    ak = _read_text(akpath)
+    if ak is None:
+        add("authkeys", Severity.WARN, "No unlock key configured",
+            "expected a dedicated key at %s" % akpath,
+            "run: %s install --pubkey '<ssh-ed25519 ...>'" % PROG)
+    else:
+        key = validate_pubkey(ak)
+        if not key:
+            add("authkeys", Severity.HIGH, "Unlock key file has no valid key",
+                "%s does not contain a recognised SSH public key" % akpath)
+        else:
+            mode = file_mode(akpath)
+            if mode is not None and mode & 0o077:
+                add("authkeys", Severity.WARN,
+                    "Unlock key file is group/world accessible",
+                    "%s mode is %s" % (akpath, oct(mode)),
+                    "chmod 600 %s" % akpath)
+            else:
+                add("authkeys", Severity.OK, "Dedicated unlock key present",
+                    "%s (%s...)" % (akpath, key.split()[0]))
+            if akpath.endswith("/root/.ssh/authorized_keys"):
+                add("authkeys", Severity.HIGH,
+                    "Unlock key is root's main authorized_keys",
+                    "this also grants root SSH to the running system")
+
+    # Host key isolation
+    if backend.uses_dedicated_host_key():
+        add("hostkey", Severity.OK, "Initramfs uses a dedicated host key",
+            "system private host keys are not placed in /boot")
+    else:
+        add("hostkey", Severity.WARN,
+            "Initramfs would reuse the system SSH host key",
+            "the system's private host key would sit in the unencrypted /boot",
+            "generate a dedicated key: %s install (does this automatically)" % PROG)
+    for label, fp in backend.host_key_fingerprints():
+        add("fingerprint", Severity.INFO, "Host key fingerprint - %s" % label, fp,
+            "pin this; never connect with StrictHostKeyChecking=no")
+
+    # Kernel cmdline / networking
+    cfg_ip = backend.configured_cmdline()
+    live = _read_text("/proc/cmdline") or ""
+    if cfg_ip:
+        add("network", Severity.OK, "Boot networking configured", cfg_ip)
+    elif "ip=" in live:
+        add("network", Severity.INFO, "ip= present on the live cmdline",
+            "but no managed config found; install would add one")
+    else:
+        add("network", Severity.WARN, "No boot-time network configuration",
+            "the initramfs needs an address to be reachable",
+            "run: %s install --ip <addr/prefix> --gateway <gw> [--interface <if>]"
+            % PROG)
+
+    # Initramfs image contents
+    found, info = backend.inspect_initramfs()
+    if found is None:
+        add("initramfs", Severity.INFO, "Initramfs image not inspected", info)
+    else:
+        missing_bits = [k for k, v in found.items() if not v]
+        if not missing_bits:
+            add("initramfs", Severity.OK, "Initramfs contains the unlock pieces",
+                "image: %s\n%s" % (info, ", ".join(sorted(found))))
+        else:
+            add("initramfs", Severity.WARN,
+                "Initramfs missing: %s" % ", ".join(sorted(missing_bits)),
+                "image: %s" % info,
+                "run: %s install  then rebuild" % PROG)
+
+    # Output
+    if as_json:
+        worst = max((f.severity for f in findings), default=Severity.OK)
+        payload = {
+            "tool": PROG, "version": VERSION,
+            "os": {"id": os_info.id, "version": os_info.version_id,
+                   "family": os_info.family, "backend": backend.pretty},
+            "worst_severity": SEV_LABEL[worst].lower(),
+            "findings": [f.as_dict() for f in findings],
+        }
+        reporter.out(json.dumps(payload, indent=2))
+    else:
+        reporter.section("Audit: remote LUKS unlock over SSH")
+        for f in findings:
+            reporter.finding(f)
+        counts = {}
+        for f in findings:
+            counts[f.severity] = counts.get(f.severity, 0) + 1
+        summary = "  ".join(
+            "%s:%d" % (SEV_LABEL[s], counts[s])
+            for s in sorted(counts, reverse=True))
+        reporter.section("Summary")
+        reporter.out("  " + summary)
+
+    worst = max((f.severity for f in findings), default=Severity.OK)
+    if worst >= Severity.HIGH:
+        return 2
+    if worst >= Severity.WARN:
+        return 1
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# install
+# --------------------------------------------------------------------------- #
+def run_install(backend, runner, reporter, os_info, args):
+    reporter.section("Install plan: remote LUKS unlock over SSH")
+    reporter.out("  system : %s" % os_info.pretty)
+    reporter.out("  backend: %s" % backend.pretty)
+    reporter.out("  mode   : %s" % ("APPLY (writing changes)" if runner.apply
+                                    else "dry-run (no changes; pass --apply)"))
+
+    if runner.apply and not is_root():
+        reporter.err("--apply needs root privileges. Re-run with sudo.")
+        return 1
+
+    # Resolve the public key.
+    pubkey = None
+    if args.pubkey:
+        pubkey = validate_pubkey(args.pubkey)
+    elif args.authorized_keys:
+        text = _read_text(args.authorized_keys)
+        if text is None:
+            reporter.err("cannot read key file: %s" % args.authorized_keys)
+            return 1
+        pubkey = validate_pubkey(text)
+    if not pubkey:
+        reporter.err("a valid SSH public key is required "
+                     "(--pubkey '<ssh-ed25519 ...>' or --authorized-keys FILE)")
+        return 1
+
+    # Resolve networking.
+    ip_param = None
+    if args.dhcp:
+        ip_param = build_ip_cmdline(None, None, args.interface, True)
+    elif args.ip:
+        if "/" not in str(args.ip):
+            reporter.err("--ip needs a prefix length, e.g. 10.0.0.5/24 "
+                         "(pass /32 explicitly for a point-to-point host route)")
+            return 1
+        try:
+            iface_addr = ipaddress.ip_interface(str(args.ip))
+        except ValueError as exc:
+            reporter.err("invalid --ip %r: %s (use address/prefix, e.g. 10.0.0.5/24)"
+                         % (args.ip, exc))
+            return 1
+        if iface_addr.version != 4:
+            reporter.err("only IPv4 static addresses are supported in this version "
+                         "(IPv6 needs a different ip= syntax); use --dhcp otherwise")
+            return 1
+        if iface_addr.network.prefixlen == iface_addr.max_prefixlen and not args.gateway:
+            reporter.warn("host route (/%d) without --gateway may be unreachable"
+                          % iface_addr.max_prefixlen)
+        ip_param = build_ip_cmdline(iface_addr, args.gateway, args.interface, False)
+    else:
+        reporter.warn("no --ip or --dhcp given: skipping network configuration "
+                      "(the initramfs will not be reachable until you add one)")
+
+    # Preflight: LUKS present?
+    luks, detail = detect_luks(runner)
+    if not luks:
+        if runner.apply and not args.force:
+            reporter.err("no LUKS volume detected (%s). Use --force to proceed anyway."
+                         % detail)
+            return 1
+        reporter.warn("no LUKS volume detected (%s)" % detail)
+
+    try:
+        # 1. packages
+        reporter.step("Packages")
+        missing = backend.missing_packages()
+        if missing:
+            backend.install_packages(missing)
+        else:
+            reporter.ok("required packages already installed")
+
+        # 2. dedicated unlock key
+        reporter.step("Unlock key")
+        backend.write_authorized_keys(pubkey)
+
+        # 3. dedicated initramfs host key
+        reporter.step("Initramfs host key")
+        note = backend.ensure_host_key()
+        reporter.ok(note)
+
+        # 4. networking / kernel cmdline
+        if ip_param is not None:
+            reporter.step("Networking")
+            reporter.out("  ip parameter: %s" % ip_param)
+            backend.configure_network(ip_param, args.port)
+
+        # 5. rebuild initramfs
+        reporter.step("Rebuild initramfs")
+        backend.rebuild_initramfs()
+
+    except OpError as exc:
+        reporter.err(str(exc))
+        return 1
+
+    # 6. verify + fingerprints + hint
+    reporter.step("Verification")
+    if runner.apply:
+        found, info = backend.inspect_initramfs()
+        if found is None:
+            reporter.warn("could not inspect image: %s" % info)
+        else:
+            missing_bits = [k for k, v in found.items() if not v]
+            if missing_bits:
+                reporter.warn("image missing: %s (%s)"
+                              % (", ".join(sorted(missing_bits)), info))
+            else:
+                reporter.ok("image contains the unlock pieces (%s)" % info)
+    else:
+        reporter.dry("rebuild then inspect the initramfs image")
+
+    reporter.section("Initramfs host key fingerprint (pin this)")
+    for label, fp in backend.host_key_fingerprints():
+        reporter.out("  %-28s %s" % (label + ":", fp))
+
+    reporter.section("Next steps")
+    reporter.out(backend.connect_hint(args.port))
+    if not runner.apply:
+        reporter.out("")
+        reporter.out("This was a dry run. Re-run with --apply (as root) to make "
+                     "changes, and test in a VM/snapshot before a remote reboot.")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# show
+# --------------------------------------------------------------------------- #
+def run_show(backend, runner, reporter, os_info):
+    reporter.section("Status")
+    reporter.out("  system      : %s" % os_info.pretty)
+    reporter.out("  family      : %s" % os_info.family)
+    reporter.out("  backend     : %s" % backend.pretty)
+    luks, detail = detect_luks(runner)
+    reporter.out("  luks        : %s (%s)" % ("yes" if luks else "no", detail))
+    missing = backend.missing_packages()
+    reporter.out("  packages    : %s"
+                 % ("all installed" if not missing else "missing " + ", ".join(missing)))
+    reporter.out("  unlock key  : %s" % backend.authorized_keys_path())
+    reporter.out("  cmdline     : %s" % (backend.configured_cmdline() or "(not configured)"))
+    reporter.section("Host key fingerprints")
+    for label, fp in backend.host_key_fingerprints():
+        reporter.out("  %-28s %s" % (label + ":", fp))
+    return 0
+
+
+# --------------------------------------------------------------------------- #
+# CLI
+# --------------------------------------------------------------------------- #
+def build_parser():
+    # Common flags accepted both before and after the subcommand. The copies on
+    # the subparsers use SUPPRESS so that, when absent after the subcommand,
+    # they do not overwrite a value given before it.
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--no-color", action="store_true",
+                        default=argparse.SUPPRESS, help="disable coloured output")
+    common.add_argument("-v", "--verbose", action="store_true",
+                        default=argparse.SUPPRESS,
+                        help="print the commands being run")
+
+    p = argparse.ArgumentParser(
+        prog=PROG,
+        description="Audit and configure remote LUKS unlocking over SSH in the "
+                    "initramfs (RHEL and Debian families).",
+        epilog="This tool was written without live OS testing. Audit is "
+               "read-only; install is a dry-run unless --apply is given.")
+    p.add_argument("--version", action="version",
+                   version="%s %s" % (PROG, VERSION))
+    p.add_argument("--no-color", action="store_true", help="disable coloured output")
+    p.add_argument("-v", "--verbose", action="store_true",
+                   help="print the commands being run")
+    sub = p.add_subparsers(dest="command")
+
+    pa = sub.add_parser("audit", parents=[common],
+                        help="read-only health/security audit")
+    pa.add_argument("--json", action="store_true", help="machine-readable output")
+
+    pi = sub.add_parser("install", parents=[common],
+                        help="configure remote unlock (dry-run by default)")
+    pi.add_argument("--apply", action="store_true",
+                    help="actually make changes (otherwise dry-run)")
+    pi.add_argument("--pubkey", help="SSH public key string for the unlock key")
+    pi.add_argument("--authorized-keys", metavar="FILE",
+                    help="file containing the SSH public key")
+    pi.add_argument("--port", type=int, default=DEFAULT_PORT,
+                    help="SSH port in the initramfs (default %d)" % DEFAULT_PORT)
+    net = pi.add_mutually_exclusive_group()
+    net.add_argument("--ip", help="static address as ADDR/PREFIX, e.g. 10.0.0.5/24")
+    net.add_argument("--dhcp", action="store_true", help="use DHCP in the initramfs")
+    pi.add_argument("--gateway", help="default gateway for the static address")
+    pi.add_argument("--interface", help="network interface name, e.g. eth0")
+    pi.add_argument("--force", action="store_true",
+                    help="proceed with --apply even if no LUKS volume is detected")
+
+    sub.add_parser("show", parents=[common],
+                   help="show detection, paths and host-key fingerprints")
+    return p
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    reporter = Reporter(use_color=not args.no_color, verbose=args.verbose)
+
+    if not args.command:
+        build_parser().print_help()
+        return 0
+
+    os_info = OsInfo(parse_os_release())
+    apply = getattr(args, "apply", False)
+    runner = Runner(reporter, apply=apply)
+    backend = make_backend(os_info, runner, reporter)
+
+    if backend is None:
+        reporter.err("unsupported distribution: ID=%r ID_LIKE=%r"
+                     % (os_info.id, " ".join(os_info.id_like)))
+        reporter.out("Supported: RHEL family (%s) and Debian family (%s)."
+                     % (", ".join(sorted(RHEL_IDS)), ", ".join(sorted(DEB_IDS))))
+        return 3
+
+    if args.command == "audit":
+        return run_audit(backend, runner, reporter, os_info, as_json=args.json)
+    if args.command == "install":
+        return run_install(backend, runner, reporter, os_info, args)
+    if args.command == "show":
+        return run_show(backend, runner, reporter, os_info)
+    return 0
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        sys.stderr.write("\ninterrupted\n")
+        sys.exit(130)
+    except OpError as exc:
+        sys.stderr.write("error: %s\n" % exc)
+        sys.exit(1)
