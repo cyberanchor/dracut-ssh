@@ -383,6 +383,24 @@ def _which(name):
     return shutil.which(name, path=path + os.pathsep + "/usr/local/sbin:/usr/sbin:/sbin")
 
 
+def _free_bytes(path):
+    """Bytes available to an unprivileged writer on the filesystem of `path`
+    (the conservative figure: root's reserve is not counted)."""
+    st = os.statvfs(path)
+    return st.f_bavail * st.f_frsize
+
+
+def _remove_quiet(path):
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
+def _mib(size):
+    return "%d MiB" % ((size + (1 << 20) - 1) >> 20)
+
+
 def path_state(path):
     """ "present", "missing" or "denied" (no permission to find out)."""
     try:
@@ -782,6 +800,7 @@ class Backend(object):
         self.os = os_info
         self.runner = runner
         self.reporter = reporter
+        self.skip_space_check = False  # --skip-space-check
 
     # -- can this system be handled at all? (reads) ------------------------- #
     def blockers(self, ip_param):
@@ -894,6 +913,10 @@ class Backend(object):
         if not self.runner.apply:
             return None
         return self.verify_images()
+
+    def after_install_notes(self):
+        """Things the user should know once the install has succeeded."""
+        return []
 
     # -- post-install hint ------------------------------------------------- #
     def connect_hint(self, port):
@@ -1137,9 +1160,118 @@ class RhelBackend(Backend):
         m = re.search(r"(ip=[^\"'\s]+)", text)
         return m.group(1) if m else None
 
-    def rebuild_initramfs(self):
-        return self.runner.run(["dracut", "--force", "--regenerate-all"],
-                               desc="rebuild all initramfs images (dracut)")
+    # -- rebuilding the images safely ------------------------------------- #
+    IMAGE_NEW = ".%s.new" % MARK        # a new image, before it is checked
+    IMAGE_PREVIOUS = ".%s.bak" % MARK   # the image that was replaced
+    TMPDIR = "/var/tmp"                 # where dracut stages an image
+
+    def space_problems(self, targets):
+        """Why the new images might not fit, as a list of messages (empty
+        when there is room). A build that runs out of space is the dangerous
+        case, so it is ruled out before anything is started.
+
+        Needed next to the old images: room for every new one (the old ones
+        stay until all new ones are verified, and afterwards as the kept
+        previous image). Needed in dracut's staging directory: the unpacked
+        tree plus the packed image of the largest one, estimated at five
+        times its size."""
+        sizes = [os.path.getsize(image) for _kver, image in targets]
+        margin = 32 << 20
+        need_boot = sum(size + margin for size in sizes)
+        need_tmp = 5 * max(sizes) + 2 * margin
+        boot_dir = os.path.dirname(targets[0][1])
+        free_boot, free_tmp = _free_bytes(boot_dir), _free_bytes(self.TMPDIR)
+        problems = []
+        if os.stat(boot_dir).st_dev == os.stat(self.TMPDIR).st_dev:
+            if free_boot < need_boot + need_tmp:
+                problems.append("%s and %s are on one filesystem with %s free; about "
+                                "%s are needed" % (boot_dir, self.TMPDIR, _mib(free_boot),
+                                                   _mib(need_boot + need_tmp)))
+        else:
+            if free_boot < need_boot:
+                problems.append("%s has %s free; about %s are needed for the new images"
+                                % (boot_dir, _mib(free_boot), _mib(need_boot)))
+            if free_tmp < need_tmp:
+                problems.append("%s has %s free; about %s are needed to build an image"
+                                % (self.TMPDIR, _mib(free_tmp), _mib(need_tmp)))
+        return problems
+
+    def _swap_in(self, image):
+        """Put the verified new image in place of `image`, keeping the old one.
+        The old image is hard-linked (no copy, no extra space) and the new
+        one renamed over it, which either happens completely or not at all."""
+        new, previous = image + self.IMAGE_NEW, image + self.IMAGE_PREVIOUS
+        _remove_quiet(previous)
+        try:
+            os.link(image, previous)
+        except OSError:
+            try:
+                shutil.copy2(image, previous)  # a filesystem without hard links
+            except OSError as exc:
+                _remove_quiet(previous)
+                raise OpError("cannot keep the current image %s (%s); it was not "
+                              "replaced" % (image, exc))
+        os.replace(new, image)
+        _fsync_dir(os.path.dirname(image))
+        self.reporter.ok("%s replaced; the previous image is kept as %s"
+                         % (image, previous))
+
+    def rebuild_and_verify(self):
+        """Build every image under another name, check it, then swap it in.
+
+        Not `dracut --force --regenerate-all`: dracut copies the new image
+        over the existing one and deletes that file when the copy fails, one
+        kernel after another, so a full /boot could leave the machine with no
+        initramfs at all. Here no existing image is touched until every new
+        one has been built and has passed verify_image(); a failure before
+        that point leaves the system exactly as it was."""
+        targets = self.images()
+        if not targets:
+            raise OpError("no initramfs image found to rebuild")
+        short = self.space_problems(targets)
+        if short and self.skip_space_check:
+            self.reporter.warn("space check skipped: %s" % "; ".join(short))
+        elif short:
+            raise OpError("not enough free space to rebuild the initramfs safely: %s. "
+                          "Free some space (old kernels, package caches) or, if you "
+                          "know better, pass --skip-space-check" % "; ".join(short))
+        if not self.runner.apply:
+            for kver, image in targets:
+                self.reporter.dry("build a new image for kernel %s next to %s, verify "
+                                  "it, then swap it in (the current one is kept as *%s)"
+                                  % (kver, image, self.IMAGE_PREVIOUS))
+            return None
+        built = []
+        try:
+            for kver, image in targets:
+                new = image + self.IMAGE_NEW
+                _remove_quiet(new)
+                built.append(new)
+                self.runner.run(["dracut", "--force", new, kver],
+                                desc="build a new initramfs for kernel %s" % kver)
+                problems = self.verify_image(new)
+                if problems:
+                    raise OpError("the new image for kernel %s failed the check and "
+                                  "was not installed: %s" % (kver, "; ".join(problems)))
+                self.reporter.ok("new image for kernel %s verified" % kver)
+            for _kver, image in targets:
+                self._swap_in(image)
+        finally:
+            for new in built:
+                _remove_quiet(new)  # gone already after a successful swap
+        # Kept images of kernels that were removed since would only pile up.
+        keep = {image + self.IMAGE_PREVIOUS for _kver, image in targets}
+        pattern = os.path.join(os.path.dirname(targets[0][1]),
+                               "initramfs-*.img" + self.IMAGE_PREVIOUS)
+        for path in glob.glob(pattern):
+            if path not in keep:
+                _remove_quiet(path)
+        return [(kver, image, []) for kver, image in targets]
+
+    def after_install_notes(self):
+        return ["The images that were replaced are kept in /boot as *%s; delete "
+                "them once a reboot with a remote unlock has worked."
+                % self.IMAGE_PREVIOUS]
 
     def default_kernel(self):
         rc, so, _ = self.runner.read(["grubby", "--default-kernel"])
@@ -1784,6 +1916,7 @@ def run_install(backend, runner, reporter, os_info, args):
             return 1
         reporter.warn("no LUKS volume detected (%s)" % detail)
 
+    backend.skip_space_check = bool(getattr(args, "skip_space_check", False))
     try:
         # 1. packages
         reporter.step("Packages")
@@ -1853,6 +1986,10 @@ def run_install(backend, runner, reporter, os_info, args):
 
     reporter.section("Next steps")
     reporter.out(backend.connect_hint(args.port))
+    if runner.apply:
+        for note in backend.after_install_notes():
+            reporter.out("")
+            reporter.out(note)
     if not runner.apply:
         reporter.out("")
         reporter.out("This was a dry run. Re-run with --apply (as root) to make "
@@ -1935,6 +2072,8 @@ def build_parser():
                     help="network interface, e.g. eth0 (required with --ip)")
     pi.add_argument("--force", action="store_true",
                     help="proceed with --apply even if no LUKS volume is detected")
+    pi.add_argument("--skip-space-check", action="store_true",
+                    help="rebuild the initramfs even if free space looks too small")
 
     sub.add_parser("show", parents=[common],
                    help="show detection, paths and host-key fingerprints")

@@ -103,6 +103,19 @@ def os_info(idv, like="", version="1", pretty=None):
     })
 
 
+def stub_system(backend):
+    """Make a backend independent of the machine the tests run on: no
+    blockers, and for RHEL a known kernel with room to rebuild its image."""
+    backend.blockers = lambda ip_param: []
+    if isinstance(backend, luks.RhelBackend):
+        backend.images = lambda: [("5.14.0-1.el9.x86_64",
+                                   "/boot/initramfs-5.14.0-1.el9.x86_64.img")]
+        backend.space_problems = lambda targets: []
+    else:
+        backend._grub_command = lambda: ["update-grub"]
+    return backend
+
+
 # --------------------------------------------------------------------------- #
 class DetectionTests(unittest.TestCase):
     def test_family_and_backend(self):
@@ -317,7 +330,7 @@ class RhelBackendTests(unittest.TestCase):
         rep = make_reporter()
         runner = RecordingRunner(rep, read_map)
         backend = luks.RhelBackend(os_info("almalinux", "rhel"), runner, rep)
-        backend.blockers = lambda ip_param: []  # this machine is not the target
+        stub_system(backend)
         return backend, runner
 
     def test_key_file_is_the_one_dracut_sshd_reads(self):
@@ -437,7 +450,10 @@ class RhelBackendTests(unittest.TestCase):
         self.assertTrue(any(c.startswith("dnf -y install") for c in flat), flat)
         self.assertTrue(any("ssh-keygen" in c and "dracut_ssh_host_ed25519_key" in c
                             for c in flat), flat)
-        self.assertIn("dracut --force --regenerate-all", flat)
+        # nothing is rebuilt in place, and never with --regenerate-all
+        self.assertFalse(any("regenerate-all" in c for c in flat), flat)
+        self.assertIn("build a new image for kernel 5.14.0-1.el9.x86_64",
+                      rep.stream.getvalue())
         wpaths = set(runner.write_map())
         self.assertIn("/etc/dracut-sshd/authorized_keys", wpaths)
         self.assertIn("/etc/dracut.conf.d/60-luks-ssh-unlock.conf", wpaths)
@@ -450,8 +466,7 @@ class DebianBackendTests(unittest.TestCase):
         rep = make_reporter()
         runner = RecordingRunner(rep, read_map)
         backend = luks.DebianBackend(os_info("ubuntu", "debian", "24.04"), runner, rep)
-        backend.blockers = lambda ip_param: []  # this machine is not the target
-        backend._grub_command = lambda: ["update-grub"]
+        stub_system(backend)
         return backend, runner
 
     def test_conf_dir_new_old_fallback(self):
@@ -587,7 +602,7 @@ class InstallGuardTests(unittest.TestCase):
         rep = make_reporter()
         runner = RecordingRunner(rep, read_map or {"lsblk": (0, "crypto_LUKS\n", "")})
         b = luks.RhelBackend(os_info("almalinux", "rhel"), runner, rep)
-        b.blockers = lambda ip_param: []
+        stub_system(b)
         with mock.patch.object(luks.os.path, "exists", return_value=False), \
                 mock.patch.object(luks, "path_state", return_value="missing"):
             return luks.run_install(b, runner, rep, b.os, args), runner
@@ -641,7 +656,7 @@ class InstallGuardTests(unittest.TestCase):
             runner = RecordingRunner(rep, {"lsblk": (0, "ext4\n", "")})
             runner.apply = True  # the recording methods still execute nothing
             b = luks.RhelBackend(os_info("almalinux", "rhel"), runner, rep)
-            b.blockers = lambda ip_param: []
+            stub_system(b)
             b.rebuild_and_verify = lambda: [("5.14.0-1.el9", "/boot/initramfs.img", [])]
             with mock.patch.object(luks, "is_root", return_value=True), \
                     mock.patch.object(luks.os.path, "exists", return_value=False), \
@@ -660,7 +675,7 @@ class InstallGuardTests(unittest.TestCase):
         rep = make_reporter()
         runner = RecordingRunner(rep, {"lsblk": (0, "crypto_LUKS\n", "")})
         b = luks.DebianBackend(os_info("debian"), runner, rep)
-        b.blockers = lambda ip_param: []
+        stub_system(b)
         b._conf_dir = lambda: b.NEW_DIR
         args = self._args(no_network=True, port=2200)
         with mock.patch.object(luks.os.path, "exists", return_value=False), \
@@ -1125,7 +1140,7 @@ class VerificationOutcomeTests(unittest.TestCase):
         runner = RecordingRunner(rep, {"lsblk": (0, "crypto_LUKS\n", "")})
         runner.apply = True
         b = luks.RhelBackend(os_info("almalinux", "rhel"), runner, rep)
-        b.blockers = lambda ip_param: []
+        stub_system(b)
         b.rebuild_and_verify = lambda: results
         b.host_public_keys = lambda: [("initramfs host key", HOST, None)]
         with mock.patch.object(luks, "is_root", return_value=True), \
@@ -1158,7 +1173,7 @@ class VerificationOutcomeTests(unittest.TestCase):
         rep = make_reporter()
         runner = RecordingRunner(rep)
         b = luks.RhelBackend(os_info("almalinux", "rhel"), runner, rep)
-        b.blockers = lambda ip_param: []
+        stub_system(b)
         b.missing_packages = lambda: list(missing)
         b.default_kernel = lambda: default
 
@@ -1192,6 +1207,180 @@ class VerificationOutcomeTests(unittest.TestCase):
         self.assertIn("Initramfs images not inspected", text)
         self.assertIn("run as root", text)
         self.assertNotIn("would fail", text)
+
+
+class SafeRebuildTests(unittest.TestCase):
+    """RHEL: new images are built aside, checked, and only then swapped in.
+    Real files in a temporary "/boot"; only dracut itself is simulated."""
+
+    def setUp(self):
+        self.boot = tempfile.mkdtemp(prefix="luks-ssh-unlock-boot-")
+        self.addCleanup(shutil.rmtree, self.boot, True)
+        self.rep = make_reporter()
+        self.runner = RecordingRunner(self.rep)
+        self.runner.apply = True
+        self.b = luks.RhelBackend(os_info("almalinux", "rhel"), self.runner, self.rep)
+        self.b.TMPDIR = self.boot
+        self.kernels = ["5.14.0-1.el9", "5.14.0-2.el9"]
+        self.targets = []
+        for kver in self.kernels:
+            image = os.path.join(self.boot, "initramfs-%s.img" % kver)
+            with open(image, "w") as fh:
+                fh.write("old image of %s\n" % kver)
+            self.targets.append((kver, image))
+        self.b.images = lambda: list(self.targets)
+        self.b.space_problems = lambda targets: []
+        self.verdicts = {}      # kernel -> problems found in its new image
+        self.fail_build = set()
+        self.b.verify_image = lambda image: self.verdicts.get(self._kver(image), [])
+
+        def dracut(argv, desc=None, env=None):
+            # ["dracut", "--force", <new image>, <kernel version>]
+            self.runner.runs.append(list(argv))
+            new, kver = argv[2], argv[3]
+            if kver in self.fail_build:
+                with open(new, "w") as fh:
+                    fh.write("half written")  # a failed build may leave a partial file
+                raise luks.OpError("command failed (rc=1): dracut")
+            with open(new, "w") as fh:
+                fh.write("new image of %s\n" % kver)
+            return ""
+        self.runner.run = dracut
+
+    @staticmethod
+    def _kver(image):
+        return os.path.basename(image)[len("initramfs-"):].split(".img")[0]
+
+    @staticmethod
+    def _read(path):
+        with open(path) as fh:
+            return fh.read()
+
+    def _assert_untouched(self):
+        for kver, image in self.targets:
+            self.assertEqual(self._read(image), "old image of %s\n" % kver)
+            self.assertFalse(os.path.exists(image + self.b.IMAGE_PREVIOUS))
+        self.assertEqual(sorted(os.listdir(self.boot)),
+                         sorted(os.path.basename(i) for _k, i in self.targets))
+
+    def test_images_are_swapped_in_after_all_are_verified(self):
+        inodes = {image: os.stat(image).st_ino for _k, image in self.targets}
+        results = self.b.rebuild_and_verify()
+        self.assertEqual(results, [(k, i, []) for k, i in self.targets])
+        for kver, image in self.targets:
+            self.assertEqual(self._read(image), "new image of %s\n" % kver)
+            previous = image + self.b.IMAGE_PREVIOUS
+            self.assertEqual(self._read(previous), "old image of %s\n" % kver)
+            # kept by hard link: no copy, no extra space
+            self.assertEqual(os.stat(previous).st_ino, inodes[image])
+        self.assertEqual(glob.glob(os.path.join(self.boot, "*.new")), [])
+        # dracut was never pointed at an existing image, nor told to do them all
+        self.assertEqual(len(self.runner.runs), 2)
+        for argv in self.runner.runs:
+            self.assertTrue(argv[2].endswith(self.b.IMAGE_NEW), argv)
+            self.assertNotIn("--regenerate-all", argv)
+
+    def test_a_failed_check_leaves_every_image_untouched(self):
+        # the second kernel's new image is bad: the first must not be swapped either
+        self.verdicts[self.kernels[1]] = ["sshd is not in the image"]
+        with self.assertRaises(luks.OpError) as caught:
+            self.b.rebuild_and_verify()
+        self.assertIn("was not installed", str(caught.exception))
+        self.assertIn("sshd is not in the image", str(caught.exception))
+        self._assert_untouched()
+
+    def test_a_failed_build_leaves_every_image_untouched(self):
+        self.fail_build.add(self.kernels[1])
+        with self.assertRaises(luks.OpError):
+            self.b.rebuild_and_verify()
+        self._assert_untouched()
+
+    def test_an_unreadable_new_image_is_not_installed(self):
+        def unreadable(image):
+            raise luks.ImageUnreadable("cannot read %s" % image)
+        self.b.verify_image = unreadable
+        with self.assertRaises(luks.OpError):
+            self.b.rebuild_and_verify()
+        self._assert_untouched()
+
+    def test_too_little_space_stops_before_any_build(self):
+        self.b.space_problems = lambda targets: ["/boot has 10 MiB free; about 100 MiB "
+                                                 "are needed"]
+        with self.assertRaises(luks.OpError) as caught:
+            self.b.rebuild_and_verify()
+        self.assertIn("--skip-space-check", str(caught.exception))
+        self.assertEqual(self.runner.runs, [])
+        self._assert_untouched()
+        # a dry run refuses too: the user learns before --apply
+        self.runner.apply = False
+        with self.assertRaises(luks.OpError):
+            self.b.rebuild_and_verify()
+        # and it can be overridden on purpose
+        self.runner.apply = True
+        self.b.skip_space_check = True
+        self.assertEqual(len(self.b.rebuild_and_verify()), 2)
+        self.assertIn("space check skipped", self.rep.stream.getvalue())
+
+    def test_dry_run_builds_nothing(self):
+        self.runner.apply = False
+        self.assertIsNone(self.b.rebuild_and_verify())
+        self.assertEqual(self.runner.runs, [])
+        self._assert_untouched()
+        self.assertIn("verify", self.rep.stream.getvalue())
+
+    def test_second_run_replaces_the_kept_image(self):
+        self.b.rebuild_and_verify()
+        self.b.rebuild_and_verify()
+        for kver, image in self.targets:
+            # one kept image per kernel, holding what was there before this run
+            self.assertEqual(self._read(image + self.b.IMAGE_PREVIOUS),
+                             "new image of %s\n" % kver)
+        self.assertEqual(len(os.listdir(self.boot)), 4)
+
+    def test_kept_images_of_removed_kernels_are_dropped(self):
+        stale = os.path.join(self.boot, "initramfs-4.18.0-old.img" + self.b.IMAGE_PREVIOUS)
+        unrelated = os.path.join(self.boot, "initramfs-4.18.0-old.img.bak")
+        for path in (stale, unrelated):
+            with open(path, "w") as fh:
+                fh.write("x")
+        self.b.rebuild_and_verify()
+        self.assertFalse(os.path.exists(stale))
+        self.assertTrue(os.path.exists(unrelated))  # not ours: left alone
+
+    def test_space_estimate(self):
+        b = luks.RhelBackend(os_info("almalinux", "rhel"), self.runner, self.rep)
+        b.TMPDIR = self.boot  # same filesystem as the images
+        # two tiny images: 2 x 32 MiB next to them + 64 MiB to build = 128 MiB
+        with mock.patch.object(luks, "_free_bytes", return_value=1 << 40):
+            self.assertEqual(b.space_problems(self.targets), [])
+        with mock.patch.object(luks, "_free_bytes", return_value=100 << 20):
+            problems = b.space_problems(self.targets)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("one filesystem", problems[0])
+        self.assertIn("100 MiB free", problems[0])
+
+        # /boot and the staging directory on different filesystems
+        other = tempfile.mkdtemp(prefix="luks-ssh-unlock-tmp-")
+        self.addCleanup(shutil.rmtree, other, True)
+        b.TMPDIR = other
+        real_stat = os.stat
+
+        class Device(object):
+            def __init__(self, dev):
+                self.st_dev = dev
+
+        def stat(path, *args, **kwargs):
+            if path == self.boot:
+                return Device(1)
+            if path == other:
+                return Device(2)
+            return real_stat(path, *args, **kwargs)
+        free = {self.boot: 100 << 20, other: 10 << 20}
+        with mock.patch.object(luks.os, "stat", side_effect=stat), \
+                mock.patch.object(luks, "_free_bytes", side_effect=free.get):
+            problems = b.space_problems(self.targets)
+        self.assertEqual(len(problems), 1)       # /boot is fine, the staging area is not
+        self.assertIn(other, problems[0])
 
 
 class PreflightTests(unittest.TestCase):
