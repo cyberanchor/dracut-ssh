@@ -49,6 +49,7 @@ import ipaddress
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from enum import IntEnum
@@ -60,6 +61,8 @@ if sys.version_info < (3, 6):
 PROG = "luks-ssh-unlock"
 VERSION = "1.0.0"
 DEFAULT_PORT = 2222
+# Marks the temporary and side files this tool creates next to managed files.
+MARK = "luks-ssh-unlock"
 
 # RHEL-family and Debian-family distribution IDs (from /etc/os-release ID / ID_LIKE)
 RHEL_IDS = {
@@ -126,20 +129,34 @@ class Reporter(object):
         Severity.HIGH: "red", Severity.CRIT: "red",
     }
 
-    def __init__(self, use_color=True, verbose=False, stream=None):
+    def __init__(self, use_color=True, verbose=False, stream=None, err_stream=None):
         self.stream = stream or sys.stdout
+        # Errors and the verbose command echo go to a separate stream, so that
+        # machine-readable output on stdout stays clean. When only `stream` is
+        # given (tests, embedding) everything goes there.
+        self.err_stream = err_stream or (stream if stream is not None else sys.stderr)
         self.verbose = verbose
-        env_no_color = os.environ.get("NO_COLOR") is not None
-        self.color = bool(use_color) and not env_no_color and self.stream.isatty()
+        allowed = bool(use_color) and os.environ.get("NO_COLOR") is None
+        self.color = allowed and _isatty(self.stream)
+        self.err_color = allowed and _isatty(self.err_stream)
 
-    def _c(self, text, *names):
-        if not self.color:
+    def _paint(self, enabled, text, *names):
+        if not enabled:
             return text
         pre = "".join(self._CODES[n] for n in names)
         return pre + text + self._CODES["reset"]
 
+    def _c(self, text, *names):
+        return self._paint(self.color, text, *names)
+
     def out(self, text=""):
+        # Flushed line by line: child processes write to the same terminal.
         self.stream.write(text + "\n")
+        self.stream.flush()
+
+    def _err_out(self, text):
+        self.err_stream.write(text + "\n")
+        self.err_stream.flush()
 
     def section(self, title):
         self.out("")
@@ -156,14 +173,18 @@ class Reporter(object):
         self.out(self._c(" warn ", "yellow") + text)
 
     def err(self, text):
-        self.out(self._c(" fail ", "red") + text)
+        self._err_out(self._paint(self.err_color, " fail ", "red") + text)
 
     def dry(self, text):
         self.out(self._c("[dry-run] ", "cyan") + "would " + text)
 
     def cmd(self, argv):
         if self.verbose:
-            self.out(self._c("  $ " + " ".join(argv), "grey"))
+            self._err_out(self._paint(self.err_color, "  $ " + " ".join(argv), "grey"))
+
+    def child(self, line):
+        """One line of output from a command this tool is running."""
+        self.out(self._c("      | ", "dim") + line)
 
     def finding(self, f):
         tag = self._c(" %-4s " % SEV_LABEL[f.severity], self._SEV_COLOR[f.severity])
@@ -194,48 +215,61 @@ class Runner(object):
         """Run a read-only command. Returns (rc, stdout, stderr); rc=127 if the
         binary is missing, rc=126 on permission error."""
         self.reporter.cmd(argv)
+        env = dict(os.environ)
+        env["LC_ALL"] = "C"  # stable, parseable output
         try:
             p = subprocess.run(
-                argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                universal_newlines=True,
+                argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE, env=env,
             )
-            return p.returncode, p.stdout, p.stderr
         except FileNotFoundError:
             return 127, "", "command not found: %s" % argv[0]
         except PermissionError as exc:
             return 126, "", str(exc)
+        return p.returncode, _decode(p.stdout), _decode(p.stderr)
 
     # -- mutations: gated by apply ----------------------------------------- #
     def run(self, argv, desc=None, env=None):
+        """Run a command that changes the system. Its output is shown line by
+        line as it arrives (package managers and initramfs builders print
+        warnings that matter even when they exit 0) and is returned as text.
+        Raises OpError when the command cannot be started or exits non-zero.
+        In a dry run nothing is executed and "" is returned."""
         label = desc or " ".join(argv)
         if not self.apply:
             self.reporter.dry("run: " + label)
-            return True
+            return ""
         self.reporter.cmd(argv)
         runenv = dict(os.environ)
         if env:
             runenv.update(env)
         try:
-            p = subprocess.run(
-                argv, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                universal_newlines=True, env=runenv,
+            # stdin is closed: a child that asks a question must fail at once
+            # rather than wait for an answer nobody can see.
+            p = subprocess.Popen(
+                argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, env=runenv,
             )
         except FileNotFoundError:
             raise OpError("command not found: %s" % argv[0])
-        if p.returncode != 0:
-            tail = (p.stdout or "").strip().splitlines()[-8:]
-            raise OpError("command failed (rc=%d): %s\n%s"
-                          % (p.returncode, label, "\n".join(tail)))
+        except PermissionError as exc:
+            raise OpError("cannot run %s: %s" % (argv[0], exc))
+        lines = []
+        for raw in p.stdout:
+            line = _decode(raw).rstrip("\r\n")
+            lines.append(line)
+            self.reporter.child(line)
+        p.stdout.close()
+        rc = p.wait()
+        if rc != 0:
+            raise OpError("command failed (rc=%d): %s" % (rc, label))
         self.reporter.ok(label)
-        return True
+        return "\n".join(lines)
 
     def ensure_dir(self, path, mode=0o755, desc=None):
+        """Create `path` if it is missing. An existing directory is left as it
+        is: its mode was chosen by a package or by the administrator."""
         if os.path.isdir(path):
-            if self.apply:
-                try:
-                    os.chmod(path, mode)
-                except OSError:
-                    pass
             return True
         if not self.apply:
             self.reporter.dry("create directory %s (mode %s)" % (path, oct(mode)))
@@ -246,27 +280,53 @@ class Runner(object):
         return True
 
     def write_file(self, path, content, mode=0o644, desc=None):
+        """Write `content` to `path` atomically, with mode `mode`.
+
+        Returns True when the file was (or, in a dry run, would be) changed
+        and False when it is already current: an unchanged file is neither
+        rewritten nor backed up, so repeated runs leave no trail. A file that
+        does change is backed up first, and if the backup cannot be made the
+        original is left untouched (OpError)."""
         if not content.endswith("\n"):
             content += "\n"
         data = content.encode("utf-8")
+        state, existing = read_state(path)
+        current = state == "ok" and existing == content and file_mode(path) == mode
         if not self.apply:
-            existing = _read_text(path)
-            if existing is not None and existing == content:
+            if current:
                 self.reporter.dry("leave %s unchanged (already current)" % path)
             else:
-                verb = "update" if existing is not None else "create"
+                verb = "create" if state == "missing" else "update"
                 self.reporter.dry("%s %s (%d bytes, mode %s)"
                                   % (verb, path, len(data), oct(mode)))
-            return True
-        parent = os.path.dirname(path)
-        if parent and not os.path.isdir(parent):
-            os.makedirs(parent, exist_ok=True)
+            return not current
+        if current:
+            self.reporter.ok("%s is already up to date" % (desc or path))
+            return False
+        parent = os.path.dirname(path) or "."
+        if not os.path.isdir(parent):
+            os.makedirs(parent, mode=0o755, exist_ok=True)
         backup = _backup_file(path)
-        tmp = path + ".luksssh.tmp"
-        with open(tmp, "wb") as fh:
-            fh.write(data)
-        os.chmod(tmp, mode)
-        os.replace(tmp, path)
+        tmp = "%s.%s.tmp" % (path, MARK)
+        try:
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+            # Created with its final mode, so a private file is never
+            # readable by others, not even for a moment.
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+                fh.flush()
+                os.fsync(fh.fileno())
+            os.chmod(tmp, mode)  # the umask may have cleared bits
+            os.replace(tmp, path)
+        except OSError:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+        _fsync_dir(parent)
         msg = "wrote %s" % (desc or path)
         if backup:
             msg += " (backup: %s)" % backup
@@ -277,25 +337,73 @@ class Runner(object):
 # --------------------------------------------------------------------------- #
 # Small helpers
 # --------------------------------------------------------------------------- #
-def _read_text(path):
+def _isatty(stream):
+    try:
+        return bool(stream.isatty())
+    except (AttributeError, ValueError):
+        return False
+
+
+def _decode(data):
+    """Bytes from a child process as text; undecodable bytes never raise."""
+    if isinstance(data, bytes):
+        return data.decode("utf-8", "replace")
+    return data or ""
+
+
+def read_state(path):
+    """Read a text file. Returns (state, text): state is "ok", "missing" (no
+    such file) or "denied" (it is there, or may be, but cannot be read).
+    Callers that must not confuse "absent" with "not allowed to look" use the
+    state; the others use _read_text()."""
     try:
         with open(path, "r", encoding="utf-8", errors="replace") as fh:
-            return fh.read()
-    except (OSError, IOError):
-        return None
+            return "ok", fh.read()
+    except (FileNotFoundError, NotADirectoryError):
+        return "missing", None
+    except OSError:
+        return "denied", None
+
+
+def _read_text(path):
+    return read_state(path)[1]
+
+
+def _fsync_dir(path):
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 def _backup_file(path):
-    if not os.path.exists(path):
+    """Copy `path` to a timestamped sibling, keeping its mode and times.
+    Returns the backup path, or None when there is nothing to back up. Raises
+    OpError when the copy fails: the caller must then not touch `path`."""
+    if not os.path.lexists(path):
         return None
     stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
     backup = "%s.bak-%s" % (path, stamp)
+    serial = 1
+    while os.path.lexists(backup):
+        backup = "%s.bak-%s-%d" % (path, stamp, serial)
+        serial += 1
     try:
-        with open(path, "rb") as src, open(backup, "wb") as dst:
-            dst.write(src.read())
-        return backup
-    except (OSError, IOError):
-        return None
+        shutil.copy2(path, backup)
+    except OSError as exc:
+        try:
+            os.unlink(backup)
+        except OSError:
+            pass
+        raise OpError("cannot back up %s (%s); the file was left untouched"
+                      % (path, exc))
+    return backup
 
 
 def parse_os_release(path="/etc/os-release"):
@@ -1122,7 +1230,7 @@ def main(argv=None):
     if backend is None:
         reporter.err("unsupported distribution: ID=%r ID_LIKE=%r"
                      % (os_info.id, " ".join(os_info.id_like)))
-        reporter.out("Supported: RHEL family (%s) and Debian family (%s)."
+        reporter.err("supported: RHEL family (%s) and Debian family (%s)"
                      % (", ".join(sorted(RHEL_IDS)), ", ".join(sorted(DEB_IDS))))
         return 3
 

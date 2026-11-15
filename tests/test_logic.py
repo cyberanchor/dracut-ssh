@@ -25,9 +25,14 @@ and accepts the SSH unlock. Do that on a throwaway VM.
 Run:  python3 tests/test_logic.py -v
 """
 import argparse
+import glob
 import io
+import json
 import os
+import shutil
+import stat
 import sys
+import tempfile
 import unittest
 from unittest import mock
 
@@ -50,6 +55,7 @@ class RecordingRunner(luks.Runner):
         self.dirs = []     # path
 
     def read(self, argv):
+        self.reporter.cmd(argv)  # echoed like the real Runner does
         key = " ".join(argv)
         for needle, result in self.read_map.items():
             if needle in key:
@@ -58,7 +64,7 @@ class RecordingRunner(luks.Runner):
 
     def run(self, argv, desc=None, env=None):
         self.runs.append(list(argv))
-        return True
+        return ""
 
     def ensure_dir(self, path, mode=0o755, desc=None):
         self.dirs.append(path)
@@ -367,6 +373,131 @@ class InstallGuardTests(unittest.TestCase):
         rc, _ = self._run(self._args(ip="10.0.0.50/24", gateway="10.0.0.1"),
                           read_map={"lsblk": (0, "ext4\n", "")})
         self.assertEqual(rc, 0)
+
+
+class RunnerFileOpsTests(unittest.TestCase):
+    """The real Runner in apply mode, pointed at a temporary directory."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="luks-ssh-unlock-test-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.rep = make_reporter()
+        self.runner = luks.Runner(self.rep, apply=True)
+
+    @staticmethod
+    def _mode(path):
+        return stat.S_IMODE(os.stat(path).st_mode)
+
+    @staticmethod
+    def _backups(path):
+        return sorted(glob.glob(path + ".bak-*"))
+
+    def test_unchanged_file_is_not_rewritten_or_backed_up(self):
+        p = os.path.join(self.tmp, "conf")
+        self.assertTrue(self.runner.write_file(p, "a=1", mode=0o600))
+        inode = os.stat(p).st_ino
+        self.assertFalse(self.runner.write_file(p, "a=1", mode=0o600))
+        self.assertFalse(self.runner.write_file(p, "a=1\n", mode=0o600))
+        self.assertEqual(os.stat(p).st_ino, inode)
+        self.assertEqual(self._backups(p), [])
+
+    def test_changed_file_is_backed_up_with_the_same_mode(self):
+        p = os.path.join(self.tmp, "authorized_keys")
+        self.runner.write_file(p, "old", mode=0o600)
+        self.assertTrue(self.runner.write_file(p, "new", mode=0o600))
+        backups = self._backups(p)
+        self.assertEqual(len(backups), 1)
+        with open(backups[0]) as fh:
+            self.assertEqual(fh.read(), "old\n")
+        self.assertEqual(self._mode(backups[0]), 0o600)
+        with open(p) as fh:
+            self.assertEqual(fh.read(), "new\n")
+        self.assertEqual(self._mode(p), 0o600)
+
+    def test_new_file_gets_exactly_the_requested_mode(self):
+        old_umask = os.umask(0o077)
+        try:
+            p = os.path.join(self.tmp, "public.conf")
+            self.runner.write_file(p, "a=1", mode=0o644)
+            self.assertEqual(self._mode(p), 0o644)
+        finally:
+            os.umask(old_umask)
+
+    def test_failed_write_leaves_no_temp_file_and_keeps_the_original(self):
+        p = os.path.join(self.tmp, "conf")
+        self.runner.write_file(p, "old")
+        with mock.patch.object(luks.os, "replace", side_effect=OSError("boom")):
+            with self.assertRaises(OSError):
+                self.runner.write_file(p, "new")
+        self.assertEqual(glob.glob(os.path.join(self.tmp, "*.tmp")), [])
+        with open(p) as fh:
+            self.assertEqual(fh.read(), "old\n")
+
+    def test_backup_failure_leaves_the_original_untouched(self):
+        p = os.path.join(self.tmp, "conf")
+        self.runner.write_file(p, "old")
+        with mock.patch.object(luks.shutil, "copy2", side_effect=OSError("disk full")):
+            with self.assertRaises(luks.OpError):
+                self.runner.write_file(p, "new")
+        with open(p) as fh:
+            self.assertEqual(fh.read(), "old\n")
+
+    def test_existing_directory_keeps_its_mode(self):
+        d = os.path.join(self.tmp, "pkgdir")
+        os.mkdir(d, 0o700)
+        self.runner.ensure_dir(d, mode=0o755)
+        self.assertEqual(self._mode(d), 0o700)
+
+    def test_dry_run_reports_change_without_writing(self):
+        dry = luks.Runner(make_reporter(), apply=False)
+        p = os.path.join(self.tmp, "conf")
+        self.assertTrue(dry.write_file(p, "a=1"))
+        self.assertFalse(os.path.exists(p))
+        self.runner.write_file(p, "a=1")
+        self.assertFalse(dry.write_file(p, "a=1"))
+
+    def test_run_shows_output_and_raises_on_failure(self):
+        out = self.runner.run(["sh", "-c", "echo one; echo two >&2"])
+        self.assertEqual(out, "one\ntwo")
+        self.assertIn("| one", self.rep.stream.getvalue())
+        with self.assertRaises(luks.OpError):
+            self.runner.run(["sh", "-c", "echo boom; exit 3"])
+        self.assertIn("| boom", self.rep.stream.getvalue())
+        with self.assertRaises(luks.OpError):
+            self.runner.run(["/nonexistent/luks-ssh-unlock-binary"])
+
+    def test_children_get_no_stdin(self):
+        # A child that asks a question must see end-of-file at once.
+        out = self.runner.run(["sh", "-c", 'read answer; echo "got:[$answer]"'])
+        self.assertEqual(out, "got:[]")
+
+    def test_read_tolerates_undecodable_output(self):
+        rc, out, _ = self.runner.read(["printf", "ok\\377\\n"])
+        self.assertEqual(rc, 0)
+        self.assertTrue(out.startswith("ok"))
+        self.assertEqual(self.runner.read(["/nonexistent/luks-ssh-unlock-binary"])[0], 127)
+
+
+class OutputStreamTests(unittest.TestCase):
+    def test_errors_and_command_echo_stay_off_stdout(self):
+        out, err = io.StringIO(), io.StringIO()
+        rep = luks.Reporter(use_color=False, verbose=True, stream=out, err_stream=err)
+        rep.err("bad thing")
+        rep.cmd(["ls", "-l"])
+        rep.out("data")
+        self.assertEqual(out.getvalue(), "data\n")
+        self.assertIn("bad thing", err.getvalue())
+        self.assertIn("$ ls -l", err.getvalue())
+
+    def test_verbose_json_audit_is_valid_json(self):
+        out, err = io.StringIO(), io.StringIO()
+        rep = luks.Reporter(use_color=False, verbose=True, stream=out, err_stream=err)
+        runner = RecordingRunner(rep)
+        backend = luks.RhelBackend(os_info("almalinux", "rhel"), runner, rep)
+        luks.run_audit(backend, runner, rep, backend.os, as_json=True)
+        payload = json.loads(out.getvalue())
+        self.assertEqual(payload["tool"], luks.PROG)
+        self.assertIn("$ rpm -q", err.getvalue())
 
 
 if __name__ == "__main__":
