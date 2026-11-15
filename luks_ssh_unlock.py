@@ -47,6 +47,7 @@ import base64
 import binascii
 import datetime
 import glob
+import hashlib
 import ipaddress
 import json
 import os
@@ -203,6 +204,10 @@ class Reporter(object):
 # --------------------------------------------------------------------------- #
 class OpError(Exception):
     pass
+
+
+class ImageUnreadable(OpError):
+    """An initramfs image could not be listed (no permission, no tool)."""
 
 
 class Runner(object):
@@ -663,6 +668,51 @@ def parse_pubkeys(text):
     return keys, errors
 
 
+def key_idents(text):
+    """The set of keys (type, blob) in authorized_keys-style text."""
+    keys, _ = parse_pubkeys(text or "")
+    return {key_ident(k) for k in keys}
+
+
+def sha256_fingerprint(line):
+    """The fingerprint OpenSSH prints for a public key line ("SHA256:..."),
+    or None when the line is not a key. Computed here so that it is the same
+    for OpenSSH and Dropbear keys, whatever their tools print."""
+    ident = key_ident(line or "")
+    if not ident:
+        return None
+    try:
+        blob = base64.b64decode(ident[1].encode("ascii"), validate=True)
+    except (binascii.Error, ValueError):
+        return None
+    digest = base64.b64encode(hashlib.sha256(blob).digest()).decode("ascii")
+    return "SHA256:" + digest.rstrip("=")
+
+
+_CPIO_LINE = re.compile(
+    r"^[-dlcbps][-rwxsStT]{9}[.+]?\s+\d+\s+\S+\s+\S+\s+(\d+)(?:,\s*\d+)?\s+"
+    r"[A-Za-z]{3}\s+\d+\s+(?:\d{4}|\d\d:\d\d)\s+(.+)$")
+
+
+def parse_cpio_listing(text):
+    """Parse the `ls -l` style listing of an initramfs (lsinitrd, lsinitramfs
+    -l). Returns {path: size in bytes}. A symlink is listed under its own
+    name; a leading "./" is dropped. Lines that are not file entries (the
+    headers lsinitrd prints) are ignored."""
+    out = {}
+    for line in text.splitlines():
+        m = _CPIO_LINE.match(line)
+        if not m:
+            continue
+        name = m.group(2)
+        if line[0] == "l" and " -> " in name:
+            name = name.split(" -> ", 1)[0]
+        if name.startswith("./"):
+            name = name[2:]
+        out[name] = int(m.group(1))
+    return out
+
+
 def collect_keys(strings, files):
     """Gather keys from --pubkey strings and --authorized-keys files.
     Returns (keys, errors); every invalid line is an error, so that no key is
@@ -773,9 +823,22 @@ class Backend(object):
         """Ensure a dedicated initramfs host key exists. Returns a note str."""
         raise NotImplementedError
 
-    def host_key_fingerprints(self):
-        """Return list of (label, fingerprint-or-status)."""
+    def host_public_keys(self):
+        """The host keys the initramfs SSH server will present, as a list of
+        (label, public key line or None, note)."""
         raise NotImplementedError
+
+    def host_key_fingerprints(self):
+        """[(label, text)] for display: the SHA256 fingerprint of each host
+        key, or the reason there is none to show."""
+        out = []
+        for label, line, note in self.host_public_keys():
+            fingerprint = sha256_fingerprint(line) if line else None
+            if fingerprint:
+                out.append((label, "%s (%s)" % (fingerprint, key_ident(line)[0])))
+            else:
+                out.append((label, note or "unreadable"))
+        return out
 
     def uses_dedicated_host_key(self):
         raise NotImplementedError
@@ -792,13 +855,45 @@ class Backend(object):
     def rebuild_initramfs(self):
         raise NotImplementedError
 
-    def initramfs_path(self):
+    def default_kernel(self):
+        """The kernel version the boot loader starts by default, if known."""
+        return None
+
+    def _list_image(self, argv, image):
+        """Run a listing command for `image`; return {path: size}. Raises
+        ImageUnreadable when the image cannot be read."""
+        rc, so, se = self.runner.read(argv)
+        if rc == 127:
+            raise ImageUnreadable("%s is not available" % argv[0])
+        if rc != 0:
+            if rc == 126 or "permission" in (se + so).lower():
+                reason = "permission denied (run as root)"
+            else:
+                reason = (se.strip().splitlines() or ["exit code %d" % rc])[-1]
+            raise ImageUnreadable("cannot read %s: %s" % (image, reason))
+        names = parse_cpio_listing(so)
+        if not names:
+            raise ImageUnreadable("%s printed no file list for %s" % (argv[0], image))
+        return names
+
+    def verify_image(self, image):
+        """Compare one initramfs image with the configuration on the system.
+        Returns the list of problems (empty when a remote unlock would work
+        with this image). Raises ImageUnreadable when it cannot be read."""
         raise NotImplementedError
 
-    def inspect_initramfs(self):
-        """Return (ok, entries) where entries is a list of matched paths, or
-        (None, reason) if the image could not be read."""
-        raise NotImplementedError
+    def verify_images(self):
+        """Check the image of every bootable kernel: any of them may be the
+        one that boots next. Returns [(kernel, image, problems)]."""
+        return [(kver, image, self.verify_image(image)) for kver, image in self.images()]
+
+    def rebuild_and_verify(self):
+        """Rebuild the initramfs images and check them. Returns the result of
+        verify_images(), or None in a dry run."""
+        self.rebuild_initramfs()
+        if not self.runner.apply:
+            return None
+        return self.verify_images()
 
     # -- post-install hint ------------------------------------------------- #
     def connect_hint(self, port):
@@ -969,18 +1064,22 @@ class RhelBackend(Backend):
     def uses_dedicated_host_key(self):
         return bool(self.dedicated_host_keys())
 
-    def host_key_fingerprints(self):
+    @staticmethod
+    def _host_key_type_of(path):
+        m = re.search(r"dracut_ssh_host_(\w+)_key$", path)
+        return m.group(1) if m else "?"
+
+    def host_public_keys(self):
         out = []
         for key in self.dedicated_host_keys():
-            rc, so, _ = self.runner.read(["ssh-keygen", "-lf", key + ".pub"])
-            out.append(("initramfs (dedicated)", so.strip() if rc == 0 else "unreadable"))
+            state, text = read_state(key + ".pub")
+            line = text.strip() if state == "ok" and text.strip() else None
+            out.append(("initramfs host key", line,
+                        None if line else "%s.pub is %s" % (key, state)))
         if not out:
-            out.append(("initramfs (dedicated)", "not yet generated"))
-            sys_pub = "/etc/ssh/ssh_host_ed25519_key.pub"
-            if os.path.exists(sys_pub):
-                rc, so, _ = self.runner.read(["ssh-keygen", "-lf", sys_pub])
-                out.append(("system host key (would be reused until dedicated key exists)",
-                            so.strip() if rc == 0 else "unreadable"))
+            out.append(("initramfs host key", None,
+                        "not generated yet (until then dracut-sshd would use the "
+                        "system's own host keys)"))
         return out
 
     def dracut_conf(self, ip_param):
@@ -1042,31 +1141,77 @@ class RhelBackend(Backend):
         return self.runner.run(["dracut", "--force", "--regenerate-all"],
                                desc="rebuild all initramfs images (dracut)")
 
-    def initramfs_path(self):
-        rel = os.uname()[2]
-        path = "/boot/initramfs-%s.img" % rel
-        if os.path.exists(path):
-            return path
-        hits = sorted(glob.glob("/boot/initramfs-*.img"))
-        return hits[-1] if hits else path
+    def default_kernel(self):
+        rc, so, _ = self.runner.read(["grubby", "--default-kernel"])
+        name = os.path.basename(so.strip()) if rc == 0 else ""
+        return name[len("vmlinuz-"):] if name.startswith("vmlinuz-") else None
 
-    def inspect_initramfs(self):
-        path = self.initramfs_path()
-        if not os.path.exists(path):
-            return None, "initramfs image not found: %s" % path
-        rc, so, se = self.runner.read(["lsinitrd", path])
-        if rc == 127:
-            return None, "lsinitrd not available"
-        if rc == 126 or (rc != 0 and "permission" in se.lower()):
-            return None, "cannot read %s (run as root)" % path
-        if rc != 0:
-            return None, "lsinitrd failed: %s" % se.strip()
-        wanted = {"sshd": "usr/sbin/sshd", "authorized_keys": "authorized_keys",
-                  "dracut host key": "dracut_ssh_host_"}
-        found = {}
-        for label, needle in wanted.items():
-            found[label] = any(needle in line for line in so.splitlines())
-        return found, path
+    def _image_file(self, image, name):
+        """The content of one file inside the image, or None."""
+        rc, so, _ = self.runner.read(["lsinitrd", "-f", name, image])
+        return so if rc == 0 else None
+
+    def verify_image(self, image):
+        names = self._list_image(["lsinitrd", image], image)
+        problems = []
+
+        if not any(re.search(r"(^|/)s?bin/sshd$", n) for n in names):
+            problems.append("sshd is not in the image")
+
+        # Keys: the image must hold exactly the keys of the dedicated file.
+        # Comparing content also catches an image built before the last
+        # change, and one that took root's own authorized_keys.
+        key_file = self.authorized_keys_path()
+        inside = "root/.ssh/authorized_keys"
+        if inside not in names:
+            problems.append("no authorized_keys in the image")
+        elif key_idents(self._image_file(image, inside)) != key_idents(_read_text(key_file)):
+            problems.append("the keys in the image are not the keys of %s" % key_file)
+
+        # Host keys: dracut-sshd installs a dedicated key under the standard
+        # name (etc/ssh/ssh_host_<type>_key), so the file name says nothing;
+        # only the public key tells which key is inside.
+        dedicated = {}
+        for key in self.dedicated_host_keys():
+            dedicated[self._host_key_type_of(key)] = key_ident(_read_text(key + ".pub") or "")
+        in_image = sorted(m.group(1) for m in
+                          (re.match(r"^etc/ssh/ssh_host_(\w+)_key$", n) for n in names) if m)
+        if not in_image:
+            problems.append("no SSH host key in the image")
+        for ktype in in_image:
+            if ktype not in dedicated:
+                problems.append("the image carries the system's own %s host key, not "
+                                "a dedicated one" % ktype)
+                continue
+            got = key_ident(self._image_file(image, "etc/ssh/ssh_host_%s_key.pub" % ktype) or "")
+            if got is None or got != dedicated[ktype]:
+                problems.append("the %s host key in the image is not the dedicated one"
+                                % ktype)
+        for ktype in sorted(set(dedicated) - set(in_image)):
+            problems.append("the dedicated %s host key is not in the image" % ktype)
+
+        # Network. The stack must be there; the settings are only checked
+        # when they are managed here.
+        if not any(re.search(r"(^|/)(NetworkManager|systemd-networkd|wickedd|connmand|"
+                             r"dhclient|ifup)$", n) for n in names):
+            problems.append("no network stack in the image")
+        ip_param = self.configured_cmdline()
+        if ip_param:
+            cmdline = "etc/cmdline.d/01-default.conf"
+            tokens = (self._image_file(image, cmdline) or "").split() if cmdline in names else []
+            if ip_param not in tokens or "rd.neednet=1" not in tokens:
+                problems.append("the boot network settings (%s) are not in the image"
+                                % ip_param)
+
+        # Port: without the options file sshd listens on 22.
+        port = self.configured_port()
+        if port is not None and port != 22:
+            sysconfig = "etc/sysconfig/dracut-sshd"
+            text = self._image_file(image, sysconfig) if sysconfig in names else ""
+            if not re.search(r"-p[ \t]*%d\b" % port, text or ""):
+                problems.append("port %d is not set in the image (sshd would listen "
+                                "on 22)" % port)
+        return problems
 
     def connect_hint(self, port):
         # dracut-sshd does not ask by itself: its motd tells the user to run
@@ -1176,26 +1321,29 @@ class DebianBackend(Backend):
     def uses_dedicated_host_key(self):
         return True  # inherent to dropbear-initramfs
 
-    def host_key_fingerprints(self):
+    def host_public_keys(self):
         out = []
         d = self._conf_dir()
-        for keyname, label in (("dropbear_ed25519_host_key", "ed25519"),
-                               ("dropbear_rsa_host_key", "rsa"),
-                               ("dropbear_ecdsa_host_key", "ecdsa")):
-            path = os.path.join(d, keyname)
-            if not os.path.exists(path):
+        for ktype in ("ed25519", "ecdsa", "rsa"):
+            path = os.path.join(d, "dropbear_%s_host_key" % ktype)
+            if path_state(path) == "missing":
                 continue
+            # "dropbearkey -y" prints the public key in OpenSSH format. The
+            # fingerprint is computed from that line, not taken from the
+            # tool: older versions print an MD5 one, which an OpenSSH client
+            # never shows.
             rc, so, _ = self.runner.read(["dropbearkey", "-y", "-f", path])
-            fp = "unreadable"
+            line = None
             if rc == 0:
-                for line in so.splitlines():
-                    if "Fingerprint" in line:
-                        fp = line.strip()
+                for candidate in so.splitlines():
+                    if key_ident(candidate):
+                        line = candidate.strip()
                         break
-            out.append(("initramfs dropbear %s" % label, fp))
+            out.append(("initramfs host key", line,
+                        None if line else "cannot read %s (needs root)" % path))
         if not out:
-            out.append(("initramfs dropbear host keys",
-                        "generated on install / update-initramfs"))
+            out.append(("initramfs host key", None,
+                        "generated when dropbear-initramfs is installed"))
         return out
 
     def _conf_file(self):
@@ -1252,34 +1400,79 @@ class DebianBackend(Backend):
                 "command line the initramfs uses DHCP on every interface")
 
     def rebuild_initramfs(self):
-        return self.runner.run(["update-initramfs", "-u", "-k", "all"],
-                               desc="rebuild initramfs (update-initramfs)")
+        # update-initramfs replaces each image only after the new one was
+        # written completely, so a failed build keeps the old image.
+        output = self.runner.run(["update-initramfs", "-u", "-k", "all"],
+                                 desc="rebuild initramfs (update-initramfs)")
+        # The dropbear hook only warns ("SSH login to initramfs won't
+        # work!") and still exits 0; for this tool that is a failure.
+        warnings = [line.strip() for line in output.splitlines()
+                    if "dropbear" in line.lower() and "WARNING" in line]
+        if warnings:
+            raise OpError("update-initramfs reported: %s" % "; ".join(warnings))
+        return output
 
-    def initramfs_path(self):
-        rel = os.uname()[2]
-        path = "/boot/initrd.img-%s" % rel
-        if os.path.exists(path):
-            return path
-        hits = sorted(glob.glob("/boot/initrd.img-*"))
-        return hits[-1] if hits else path
+    def _unlock_key_bytes(self):
+        """The size of what the hook writes as authorized_keys into the image:
+        the dedicated file or, without one, the id_*.pub files it joins."""
+        d = self._conf_dir()
+        try:
+            return os.path.getsize(os.path.join(d, "authorized_keys"))
+        except OSError:
+            pass
+        sizes = []
+        for ktype in ("dsa", "rsa", "ecdsa", "ed25519"):
+            try:
+                sizes.append(os.path.getsize(os.path.join(d, "id_%s.pub" % ktype)))
+            except OSError:
+                pass
+        return sum(sizes) if sizes else None
 
-    def inspect_initramfs(self):
-        path = self.initramfs_path()
-        if not os.path.exists(path):
-            return None, "initramfs image not found: %s" % path
-        rc, so, se = self.runner.read(["lsinitramfs", path])
-        if rc == 127:
-            return None, "lsinitramfs not available"
-        if rc == 126 or (rc != 0 and "permission" in se.lower()):
-            return None, "cannot read %s (run as root)" % path
-        if rc != 0:
-            return None, "lsinitramfs failed: %s" % se.strip()
-        wanted = {"dropbear": "dropbear", "authorized_keys": "authorized_keys",
-                  "cryptroot-unlock": "cryptroot-unlock"}
-        found = {}
-        for label, needle in wanted.items():
-            found[label] = any(needle in line for line in so.splitlines())
-        return found, path
+    def verify_image(self, image):
+        names = self._list_image(["lsinitramfs", "-l", image], image)
+        problems = []
+
+        if not any(re.search(r"(^|/)s?bin/dropbear$", n) for n in names):
+            problems.append("dropbear is not in the image")
+        if not any(re.search(r"(^|/)bin/cryptroot-unlock$", n) for n in names):
+            problems.append("cryptroot-unlock is not in the image (cryptsetup-initramfs "
+                            "is missing, or /etc/crypttab has no device to unlock at boot)")
+        if not any(re.search(r"(^|/)etc/dropbear/dropbear_\w+_host_key$", n) for n in names):
+            problems.append("no dropbear host key in the image")
+
+        # Keys. initramfs-tools cannot print one file of an image, so the
+        # comparison is by size: the hook writes the key file with cat.
+        inside = [n for n in names if re.search(r"(^|/)root[^/]*/\.ssh/authorized_keys$", n)]
+        expected = self._unlock_key_bytes()
+        if not inside or names[inside[0]] == 0:
+            problems.append("no authorized_keys in the image")
+        elif expected is None:
+            problems.append("the image has unlock keys but %s has none" % self._conf_dir())
+        elif names[inside[0]] != expected:
+            problems.append("the keys in the image are not the keys of %s (the size "
+                            "differs)" % self._conf_dir())
+
+        # Options, the port among them: copied with cp -p under the same name.
+        conf = self._conf_file()
+        try:
+            conf_size = os.path.getsize(conf)
+        except OSError:
+            conf_size = None
+        if conf_size is not None and names.get("etc/dropbear/" + os.path.basename(conf)) != conf_size:
+            problems.append("the dropbear options in the image are not those of %s" % conf)
+
+        # An image older than the configuration cannot contain it.
+        try:
+            built = os.path.getmtime(image)
+        except OSError:
+            built = None
+        for path in (os.path.join(self._conf_dir(), "authorized_keys"), conf):
+            try:
+                if built is not None and os.path.getmtime(path) > built:
+                    problems.append("%s was changed after the image was built" % path)
+            except OSError:
+                pass
+        return problems
 
     def connect_hint(self, port):
         hint = (
@@ -1407,9 +1600,15 @@ def run_audit(backend, runner, reporter, os_info, as_json=False):
             "Initramfs would reuse the system SSH host key",
             "the system's private host key would sit in the unencrypted /boot",
             "generate a dedicated key: %s install (does this automatically)" % PROG)
-    for label, fp in backend.host_key_fingerprints():
-        add("fingerprint", Severity.INFO, "Host key fingerprint - %s" % label, fp,
-            "pin this; never connect with StrictHostKeyChecking=no")
+    for _label, line, note in backend.host_public_keys():
+        fingerprint = sha256_fingerprint(line) if line else None
+        if fingerprint:
+            add("fingerprint", Severity.INFO, "Host key the initramfs presents",
+                "%s (%s)" % (fingerprint, key_ident(line)[0]),
+                "pin it on the client; never connect with StrictHostKeyChecking=no")
+        else:
+            add("fingerprint", Severity.INFO, "Host key the initramfs presents",
+                note or "unreadable")
 
     # Kernel cmdline / networking
     cfg_ip = backend.configured_cmdline()
@@ -1425,20 +1624,38 @@ def run_audit(backend, runner, reporter, os_info, as_json=False):
             "run: %s install --ip <addr/prefix> --interface <if> [--gateway <gw>]"
             % PROG)
 
-    # Initramfs image contents
-    found, info = backend.inspect_initramfs()
-    if found is None:
-        add("initramfs", Severity.INFO, "Initramfs image not inspected", info)
+    # Initramfs images. Every bootable kernel is checked, not only the running
+    # one: the boot loader may start another (a newer kernel after an update),
+    # and each image is compared with the configuration by content, so an
+    # image built before the last change is caught too.
+    if missing:
+        add("initramfs", Severity.INFO, "Initramfs images not checked",
+            "remote unlock is not installed")
     else:
-        missing_bits = [k for k, v in found.items() if not v]
-        if not missing_bits:
-            add("initramfs", Severity.OK, "Initramfs contains the unlock pieces",
-                "image: %s\n%s" % (info, ", ".join(sorted(found))))
-        else:
-            add("initramfs", Severity.WARN,
-                "Initramfs missing: %s" % ", ".join(sorted(missing_bits)),
-                "image: %s" % info,
-                "run: %s install  then rebuild" % PROG)
+        try:
+            results = backend.verify_images()
+        except OpError as exc:
+            results = None
+            add("initramfs", Severity.INFO, "Initramfs images not inspected", str(exc))
+        if results is not None:
+            default = backend.default_kernel()
+
+            def named(kver):
+                return kver + (" (boots by default)" if kver == default else "")
+            good = [named(kver) for kver, _image, problems in results if not problems]
+            if good:
+                add("initramfs", Severity.OK,
+                    "Initramfs holds a complete unlock setup (%d image(s))" % len(good),
+                    "\n".join(good))
+            for kver, image, problems in results:
+                if problems:
+                    add("initramfs", Severity.HIGH,
+                        "A remote unlock would fail with kernel %s" % named(kver),
+                        "\n".join([image] + problems),
+                        "run: %s install ... (it rebuilds and checks every image)" % PROG)
+            if not results:
+                add("initramfs", Severity.WARN, "No initramfs image found",
+                    "nothing to check under /boot")
 
     # Output
     if as_json:
@@ -1593,33 +1810,46 @@ def run_install(backend, runner, reporter, os_info, args):
             reporter.out("  ip parameter: %s" % ip_param)
         backend.configure_network(ip_param, args.port)
 
-        # 5. rebuild initramfs
-        reporter.step("Rebuild initramfs")
-        backend.rebuild_initramfs()
+        # 5. rebuild the initramfs images and check each of them
+        reporter.step("Rebuild and verify the initramfs")
+        results = backend.rebuild_and_verify()
 
     except OpError as exc:
         reporter.err(str(exc))
         return 1
 
-    # 6. verify + fingerprints + hint
-    reporter.step("Verification")
-    if runner.apply:
-        found, info = backend.inspect_initramfs()
-        if found is None:
-            reporter.warn("could not inspect image: %s" % info)
-        else:
-            missing_bits = [k for k, v in found.items() if not v]
-            if missing_bits:
-                reporter.warn("image missing: %s (%s)"
-                              % (", ".join(sorted(missing_bits)), info))
-            else:
-                reporter.ok("image contains the unlock pieces (%s)" % info)
+    # A build that exits 0 proves nothing: dracut ignores a module that
+    # failed to install, and the dropbear hook only warns. The run succeeds
+    # only if every image really holds what a remote unlock needs.
+    if results is None:
+        reporter.dry("check every image for the SSH server, the keys, the host "
+                     "key and the settings")
     else:
-        reporter.dry("rebuild then inspect the initramfs image")
+        failed = not results
+        if not results:
+            reporter.err("no initramfs image was found to verify")
+        for _kver, image, problems in results:
+            if problems:
+                failed = True
+                reporter.err("%s: %s" % (image, "; ".join(problems)))
+            else:
+                reporter.ok("%s holds a complete unlock setup" % image)
+        if failed:
+            reporter.err("the initramfs does not match the configuration: a remote "
+                         "unlock would not work after a reboot. Fix the cause shown "
+                         "above and run install again.")
+            return 1
 
-    reporter.section("Initramfs host key fingerprint (pin this)")
-    for label, fp in backend.host_key_fingerprints():
-        reporter.out("  %-28s %s" % (label + ":", fp))
+    reporter.section("Initramfs host key (pin it on the client now)")
+    for label, line, note in backend.host_public_keys():
+        fingerprint = sha256_fingerprint(line) if line else None
+        if fingerprint:
+            ktype, blob = key_ident(line)
+            host = "<server-ip>" if args.port == 22 else "[<server-ip>]:%d" % args.port
+            reporter.out("  fingerprint : %s (%s)" % (fingerprint, ktype))
+            reporter.out("  known_hosts : %s %s %s" % (host, ktype, blob))
+        else:
+            reporter.out("  %s: %s" % (label, note or "unreadable"))
 
     reporter.section("Next steps")
     reporter.out(backend.connect_hint(args.port))

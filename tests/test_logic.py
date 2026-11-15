@@ -642,6 +642,7 @@ class InstallGuardTests(unittest.TestCase):
             runner.apply = True  # the recording methods still execute nothing
             b = luks.RhelBackend(os_info("almalinux", "rhel"), runner, rep)
             b.blockers = lambda ip_param: []
+            b.rebuild_and_verify = lambda: [("5.14.0-1.el9", "/boot/initramfs.img", [])]
             with mock.patch.object(luks, "is_root", return_value=True), \
                     mock.patch.object(luks.os.path, "exists", return_value=False), \
                     mock.patch.object(luks, "path_state", return_value="missing"), \
@@ -836,6 +837,361 @@ class OutputStreamTests(unittest.TestCase):
         payload = json.loads(out.getvalue())
         self.assertEqual(payload["tool"], luks.PROG)
         self.assertIn("$ rpm -q", err.getvalue())
+
+
+# The host key generated for these tests and the fingerprint ssh-keygen -lf
+# printed for it (and for ALICE): sha256_fingerprint() must agree with OpenSSH.
+HOST = ("ssh-ed25519 "
+        "AAAAC3NzaC1lZDI1NTE5AAAAIJuB96iMd9KbPRUIcAKM1qZ02crTehPa+SbeNlHd4ZiL "
+        "initramfs host key")
+HOST_FINGERPRINT = "SHA256:+HROVYKbgvcZNz1mV/h2Z4oRSGOcuibGgXSGSJeFs4s"
+ALICE_FINGERPRINT = "SHA256:rXQzOcDqgcJZyV2+y5c+lbBA9kKHfDAA81myUOje7+Q"
+IP = "ip=10.0.0.50::10.0.0.1:255.255.255.0::eth0:none"
+
+# The shape of real `lsinitrd` output (dracut 057, AlmaLinux 9.8), cut down.
+RHEL_LISTING = """\
+Image: /boot/initramfs-5.14.0-1.el9.x86_64.img: 34M
+========================================================================
+Version: dracut-057-120.git20260728.el9_8
+
+Arguments:  -f
+
+dracut modules:
+bash
+systemd
+sshd
+========================================================================
+crw-r--r--   1 root     root       5,   1 Aug 14 00:41 dev/console
+lrwxrwxrwx   1 root     root            7 Aug 14 00:41 bin -> usr/bin
+drwxr-xr-x   2 root     root            0 Aug 14 00:41 etc/cmdline.d
+-rw-r--r--   1 root     root           52 Aug 14 00:41 etc/cmdline.d/01-default.conf
+-rw-------   1 root     root          411 Aug 14 00:41 etc/ssh/ssh_host_ed25519_key
+-rw-r--r--   1 root     root          100 Aug 14 00:41 etc/ssh/ssh_host_ed25519_key.pub
+-rw-r--r--   1 root     root           20 Aug 14 00:41 etc/sysconfig/dracut-sshd
+-rw-r--r--   1 root     root           28 Jul  7  2022 etc/vconsole.conf
+-rw-------   1 root     root           94 Aug 14 00:41 root/.ssh/authorized_keys
+-rwxr-xr-x   1 root     root      3893928 Aug 14 00:41 usr/sbin/NetworkManager
+-rwxr-xr-x   1 root     root       941808 Aug 14 00:41 usr/sbin/sshd
+"""
+RHEL_FILES = {
+    "root/.ssh/authorized_keys": ALICE + "\n",
+    "etc/ssh/ssh_host_ed25519_key.pub": HOST + "\n",
+    "etc/cmdline.d/01-default.conf": " rd.neednet=1 " + IP + " \n",
+    "etc/sysconfig/dracut-sshd": 'SSHD_OPTS="-p 2222"\n',
+}
+
+# `lsinitramfs -l` prints the same cpio listing format.
+DEBIAN_LISTING = """\
+drwxr-xr-x   7 root     root            0 Nov 15 12:00 .
+lrwxrwxrwx   1 root     root            7 Nov 15 12:00 bin -> usr/bin
+-rw-r--r--   1 root     root           63 Nov 15 11:59 etc/dropbear/dropbear.conf
+-rw-------   1 root     root           83 Nov 14 09:00 etc/dropbear/dropbear_ed25519_host_key
+drwx------   3 root     root            0 Nov 15 12:00 root-pqTCLKR5AB
+-rw-r--r--   1 root     root           94 Nov 15 12:00 root-pqTCLKR5AB/.ssh/authorized_keys
+-rwxr-xr-x   1 root     root        18744 Nov 15 12:00 usr/bin/cryptroot-unlock
+-rwxr-xr-x   1 root     root       236000 Nov 15 12:00 usr/sbin/dropbear
+"""
+
+
+class ImageRunner(RecordingRunner):
+    """Answers the image listing and "print one file" commands from memory."""
+
+    def __init__(self, reporter, listing, files=None, rc=0, err=""):
+        super().__init__(reporter)
+        self.listing, self.files, self.rc, self.err = listing, files or {}, rc, err
+
+    def read(self, argv):
+        if argv[0] in ("lsinitrd", "lsinitramfs"):
+            if "-f" in argv:
+                return (0, self.files.get(argv[argv.index("-f") + 1], ""), "")
+            return (self.rc, self.listing if self.rc == 0 else "", self.err)
+        return super().read(argv)
+
+
+def without(listing, *needles):
+    """The listing minus every line that mentions one of `needles`."""
+    return "".join(line for line in listing.splitlines(True)
+                   if not any(n in line for n in needles))
+
+
+class ImageVerificationTests(unittest.TestCase):
+    """verify_image(): the image is compared with the system by content."""
+
+    IMAGE = "/boot/initramfs-5.14.0-1.el9.x86_64.img"
+
+    def _rhel(self, listing=RHEL_LISTING, files=None, keys=ALICE, hostpubs=None,
+              ip=IP, port=2222, **runner_kw):
+        rep = make_reporter()
+        runner = ImageRunner(rep, listing, dict(RHEL_FILES if files is None else files),
+                             **runner_kw)
+        b = luks.RhelBackend(os_info("almalinux", "rhel"), runner, rep)
+        hostpubs = {"ed25519": HOST} if hostpubs is None else hostpubs
+        b.authorized_keys_path = lambda: b.ETC_DEDICATED
+        b.dedicated_host_keys = lambda: ["/etc/ssh/dracut_ssh_host_%s_key" % t
+                                         for t in sorted(hostpubs)]
+        b.configured_cmdline = lambda: ip
+        b.configured_port = lambda: port
+        system = {b.ETC_DEDICATED: keys + "\n"}
+        for ktype, line in hostpubs.items():
+            system["/etc/ssh/dracut_ssh_host_%s_key.pub" % ktype] = line + "\n"
+        patcher = mock.patch.object(luks, "_read_text", side_effect=system.get)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return b
+
+    def _debian(self, listing=DEBIAN_LISTING, sizes=None, mtimes=None):
+        rep = make_reporter()
+        b = luks.DebianBackend(os_info("debian"), ImageRunner(rep, listing), rep)
+        b._conf_dir = lambda: b.NEW_DIR
+        sizes = {"/etc/dropbear/initramfs/authorized_keys": 94,
+                 "/etc/dropbear/initramfs/dropbear.conf": 63} if sizes is None else sizes
+        mtimes = dict({self.IMAGE: 1000.0}, **(mtimes or {}))
+
+        def lookup(table):
+            def get(path):
+                if path not in table:
+                    raise FileNotFoundError(path)
+                return table[path]
+            return get
+        for name, table in (("getsize", sizes), ("getmtime", mtimes)):
+            patcher = mock.patch.object(luks.os.path, name, side_effect=lookup(table))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return b
+
+    # -- helpers ----------------------------------------------------------- #
+    def test_listing_parser_reads_the_real_format(self):
+        names = luks.parse_cpio_listing(RHEL_LISTING)
+        self.assertEqual(names["usr/sbin/sshd"], 941808)
+        self.assertEqual(names["etc/vconsole.conf"], 28)      # "Jul  7  2022" date form
+        self.assertEqual(names["dev/console"], 5)             # device: major, minor
+        self.assertIn("bin", names)                           # symlink under its own name
+        self.assertNotIn("bash", names)                       # header lines are not files
+        self.assertEqual(len(names), 11)
+        self.assertEqual(luks.parse_cpio_listing(
+            "-rw-r--r--   1 root     root           12 Nov 15 12:00 ./conf/conf.d/x\n"),
+            {"conf/conf.d/x": 12})
+
+    def test_fingerprint_matches_ssh_keygen(self):
+        self.assertEqual(luks.sha256_fingerprint(HOST), HOST_FINGERPRINT)
+        self.assertEqual(luks.sha256_fingerprint(ALICE), ALICE_FINGERPRINT)
+        self.assertEqual(luks.sha256_fingerprint('command="x" ' + ALICE), ALICE_FINGERPRINT)
+        self.assertIsNone(luks.sha256_fingerprint("not a key"))
+        self.assertIsNone(luks.sha256_fingerprint(""))
+
+    # -- RHEL -------------------------------------------------------------- #
+    def test_a_correct_image_has_no_problems(self):
+        self.assertEqual(self._rhel().verify_image(self.IMAGE), [])
+
+    def test_dedicated_host_key_is_recognised_under_its_standard_name(self):
+        # dracut-sshd installs /etc/ssh/dracut_ssh_host_ed25519_key into the
+        # image as etc/ssh/ssh_host_ed25519_key. Looking for "dracut_ssh_host_"
+        # in the listing reported every correct image as broken.
+        self.assertNotIn("dracut_ssh_host_", RHEL_LISTING)
+        self.assertEqual(self._rhel().verify_image(self.IMAGE), [])
+
+    def test_system_host_key_in_the_image_is_a_problem(self):
+        files = dict(RHEL_FILES, **{"etc/ssh/ssh_host_ed25519_key.pub": BOB + "\n"})
+        problems = self._rhel(files=files).verify_image(self.IMAGE)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("not the dedicated one", problems[0])
+        # a key type for which no dedicated key exists is the system's own
+        listing = RHEL_LISTING + ("-rw-------   1 root     root         2602 Aug 14 00:41 "
+                                  "etc/ssh/ssh_host_rsa_key\n")
+        problems = self._rhel(listing=listing).verify_image(self.IMAGE)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("system's own rsa host key", problems[0])
+        # no dedicated key at all: everything inside is the system's
+        problems = self._rhel(hostpubs={}).verify_image(self.IMAGE)
+        self.assertTrue(any("system's own ed25519" in p for p in problems))
+
+    def test_stale_or_foreign_keys_are_a_problem(self):
+        # the key file gained a key after the image was built
+        problems = self._rhel(keys=ALICE + "\n" + BOB).verify_image(self.IMAGE)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("/etc/dracut-sshd/authorized_keys", problems[0])
+        # same key, other comment and options: still the same key
+        same = 'no-port-forwarding ' + " ".join(ALICE.split()[:2]) + " other-comment"
+        self.assertEqual(self._rhel(keys=same).verify_image(self.IMAGE), [])
+
+    def test_each_missing_piece_is_named(self):
+        cases = [
+            (without(RHEL_LISTING, "usr/sbin/sshd"), "sshd is not in the image"),
+            (without(RHEL_LISTING, "authorized_keys"), "no authorized_keys"),
+            (without(RHEL_LISTING, "ssh_host_"), "no SSH host key"),
+            (without(RHEL_LISTING, "NetworkManager"), "no network stack"),
+            (without(RHEL_LISTING, "01-default.conf"), "boot network settings"),
+            (without(RHEL_LISTING, "sysconfig/dracut-sshd"), "port 2222 is not set"),
+        ]
+        for listing, expected in cases:
+            problems = self._rhel(listing=listing).verify_image(self.IMAGE)
+            self.assertTrue(any(expected in p for p in problems), (expected, problems))
+
+    def test_settings_are_compared_by_value(self):
+        files = dict(RHEL_FILES, **{"etc/cmdline.d/01-default.conf": " rd.neednet=1 ip=dhcp \n"})
+        self.assertTrue(any("boot network settings" in p
+                            for p in self._rhel(files=files).verify_image(self.IMAGE)))
+        files = dict(RHEL_FILES, **{"etc/sysconfig/dracut-sshd": 'SSHD_OPTS="-p 22222"\n'})
+        self.assertTrue(any("port 2222" in p
+                            for p in self._rhel(files=files).verify_image(self.IMAGE)))
+        # ip= not managed here (--no-network): the settings are not demanded
+        listing = without(RHEL_LISTING, "01-default.conf")
+        self.assertEqual(self._rhel(listing=listing, ip=None).verify_image(self.IMAGE), [])
+
+    def test_usr_merged_sbin_is_accepted(self):
+        listing = RHEL_LISTING.replace("usr/sbin/sshd", "usr/bin/sshd")
+        self.assertEqual(self._rhel(listing=listing).verify_image(self.IMAGE), [])
+
+    def test_unreadable_image_is_not_guessed_at(self):
+        b = self._rhel(rc=1, err="lsinitrd: cannot open image: Permission denied")
+        with self.assertRaises(luks.ImageUnreadable) as caught:
+            b.verify_image(self.IMAGE)
+        self.assertIn("run as root", str(caught.exception))
+        with self.assertRaises(luks.ImageUnreadable):
+            self._rhel(rc=127).verify_image(self.IMAGE)
+        with self.assertRaises(luks.ImageUnreadable):
+            self._rhel(listing="no entries here\n").verify_image(self.IMAGE)
+
+    def test_every_kernel_is_checked(self):
+        b = self._rhel()
+        b.images = lambda: [("5.14.0-1.el9", "/boot/a.img"), ("5.14.0-2.el9", "/boot/b.img")]
+        self.assertEqual(b.verify_images(),
+                         [("5.14.0-1.el9", "/boot/a.img", []),
+                          ("5.14.0-2.el9", "/boot/b.img", [])])
+
+    # -- Debian ------------------------------------------------------------ #
+    def test_debian_correct_image(self):
+        self.assertEqual(self._debian().verify_image(self.IMAGE), [])
+
+    def test_debian_missing_pieces(self):
+        cases = [
+            (without(DEBIAN_LISTING, "usr/sbin/dropbear"), "dropbear is not in the image"),
+            (without(DEBIAN_LISTING, "cryptroot-unlock"), "cryptroot-unlock is not"),
+            (without(DEBIAN_LISTING, "host_key"), "no dropbear host key"),
+            (without(DEBIAN_LISTING, "authorized_keys"), "no authorized_keys"),
+            (without(DEBIAN_LISTING, "dropbear.conf"), "dropbear options"),
+        ]
+        for listing, expected in cases:
+            problems = self._debian(listing=listing).verify_image(self.IMAGE)
+            self.assertTrue(any(expected in p for p in problems), (expected, problems))
+
+    def test_debian_changed_configuration_is_detected(self):
+        conf = "/etc/dropbear/initramfs/dropbear.conf"
+        keys = "/etc/dropbear/initramfs/authorized_keys"
+        # another key file than the one in the image (by size)
+        problems = self._debian(sizes={keys: 188, conf: 63}).verify_image(self.IMAGE)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("keys in the image", problems[0])
+        # the options changed (another port)
+        problems = self._debian(sizes={keys: 94, conf: 70}).verify_image(self.IMAGE)
+        self.assertEqual(len(problems), 1)
+        self.assertIn("dropbear options", problems[0])
+        # same size, but written after the image was built
+        problems = self._debian(mtimes={keys: 2000.0}).verify_image(self.IMAGE)
+        self.assertEqual(problems, ["%s was changed after the image was built" % keys])
+
+    def test_debian_hook_warning_fails_the_rebuild(self):
+        rep = make_reporter()
+        runner = RecordingRunner(rep)
+        runner.run = lambda argv, desc=None, env=None: (
+            "update-initramfs: Generating /boot/initrd.img-6.1.0-13-amd64\n"
+            "dropbear: WARNING: Invalid authorized_keys file, SSH login to "
+            "initramfs won't work!")
+        b = luks.DebianBackend(os_info("debian"), runner, rep)
+        with self.assertRaises(luks.OpError) as caught:
+            b.rebuild_initramfs()
+        self.assertIn("won't work", str(caught.exception))
+
+    def test_debian_fingerprint_is_computed_not_copied(self):
+        rep = make_reporter()
+        runner = RecordingRunner(rep, {"dropbearkey": (
+            0, "Public key portion is:\n%s\nFingerprint: md5 aa:bb:cc:dd\n" % HOST, "")})
+        b = luks.DebianBackend(os_info("debian"), runner, rep)
+        b._conf_dir = lambda: b.NEW_DIR
+        present = lambda p: "present" if p.endswith("ed25519_host_key") else "missing"  # noqa: E731
+        with mock.patch.object(luks, "path_state", side_effect=present):
+            self.assertEqual(b.host_key_fingerprints(),
+                             [("initramfs host key", HOST_FINGERPRINT + " (ssh-ed25519)")])
+
+
+class VerificationOutcomeTests(unittest.TestCase):
+    """What install and audit do with the result of the image check."""
+
+    ARGS = dict(apply=True, pubkey=ALICE, authorized_keys=None, port=2222, ip=None,
+                gateway=None, interface=None, dhcp=True, force=False)
+
+    def _install(self, results):
+        rep = make_reporter()
+        runner = RecordingRunner(rep, {"lsblk": (0, "crypto_LUKS\n", "")})
+        runner.apply = True
+        b = luks.RhelBackend(os_info("almalinux", "rhel"), runner, rep)
+        b.blockers = lambda ip_param: []
+        b.rebuild_and_verify = lambda: results
+        b.host_public_keys = lambda: [("initramfs host key", HOST, None)]
+        with mock.patch.object(luks, "is_root", return_value=True), \
+                mock.patch.object(luks, "path_state", return_value="missing"), \
+                mock.patch.object(luks, "read_state", return_value=("missing", None)), \
+                mock.patch.object(luks.glob, "glob", return_value=[]):
+            rc = luks.run_install(b, runner, rep, b.os, argparse.Namespace(**self.ARGS))
+        return rc, rep.stream.getvalue()
+
+    def test_install_fails_when_an_image_fails_the_check(self):
+        rc, text = self._install([("5.14.0-1.el9", "/boot/a.img", []),
+                                  ("5.14.0-2.el9", "/boot/b.img", ["sshd is not in the image"])])
+        self.assertEqual(rc, 1)
+        self.assertIn("/boot/b.img: sshd is not in the image", text)
+        self.assertIn("would not work", text)
+        self.assertNotIn("Next steps", text)
+
+    def test_install_fails_when_there_is_nothing_to_check(self):
+        rc, _ = self._install([])
+        self.assertEqual(rc, 1)
+
+    def test_install_succeeds_and_prints_what_to_pin(self):
+        rc, text = self._install([("5.14.0-1.el9", "/boot/a.img", [])])
+        self.assertEqual(rc, 0)
+        self.assertIn(HOST_FINGERPRINT, text)
+        self.assertIn("[<server-ip>]:2222 ssh-ed25519 " + HOST.split()[1], text)
+        self.assertIn("systemd-tty-ask-password-agent", text)
+
+    def _audit(self, results=None, missing=(), default=None, error=None):
+        rep = make_reporter()
+        runner = RecordingRunner(rep)
+        b = luks.RhelBackend(os_info("almalinux", "rhel"), runner, rep)
+        b.blockers = lambda ip_param: []
+        b.missing_packages = lambda: list(missing)
+        b.default_kernel = lambda: default
+
+        def verify():
+            if error:
+                raise error
+            return results
+        b.verify_images = verify
+        rc = luks.run_audit(b, runner, rep, b.os)
+        return rc, rep.stream.getvalue()
+
+    def test_audit_flags_the_kernel_that_would_fail(self):
+        rc, text = self._audit(
+            [("5.14.0-1.el9", "/boot/a.img", []),
+             ("5.14.0-2.el9", "/boot/b.img", ["no authorized_keys in the image"])],
+            default="5.14.0-2.el9")
+        self.assertEqual(rc, 2)
+        self.assertIn("would fail with kernel 5.14.0-2.el9 (boots by default)", text)
+        self.assertIn("no authorized_keys in the image", text)
+        self.assertIn("complete unlock setup (1 image(s))", text)
+
+    def test_audit_does_not_check_images_when_nothing_is_installed(self):
+        rc, text = self._audit(error=AssertionError("must not be called"),
+                               missing=["dracut-sshd"])
+        self.assertIn("Initramfs images not checked", text)
+        self.assertNotEqual(rc, 2)
+
+    def test_audit_says_when_it_cannot_read_the_images(self):
+        _, text = self._audit(error=luks.ImageUnreadable("cannot read /boot/a.img: "
+                                                          "permission denied (run as root)"))
+        self.assertIn("Initramfs images not inspected", text)
+        self.assertIn("run as root", text)
+        self.assertNotIn("would fail", text)
 
 
 class PreflightTests(unittest.TestCase):
