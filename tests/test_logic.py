@@ -31,6 +31,7 @@ import json
 import os
 import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -168,6 +169,21 @@ class HelperTests(unittest.TestCase):
                          "ip=:::::eth0:dhcp")
         self.assertEqual(luks.build_ip_cmdline(None, None, None, True), "ip=dhcp")
 
+    def test_set_shell_var(self):
+        new = 'OPTS="-p 2222"'
+        # appended when there is no active assignment; a commented one stays
+        self.assertEqual(luks.set_shell_var('#OPTS=""\nIFDOWN="*"\n', "OPTS", new),
+                         '#OPTS=""\nIFDOWN="*"\n' + new + "\n")
+        self.assertEqual(luks.set_shell_var("", "OPTS", new), new + "\n")
+        self.assertEqual(luks.set_shell_var("A=1", "OPTS", new), "A=1\n" + new + "\n")
+        # every active assignment is replaced (the last one would win)
+        self.assertEqual(
+            luks.set_shell_var('OPTS="-p 1"\nA=1\n  OPTS=x\n', "OPTS", new),
+            new + "\nA=1\n" + new + "\n")
+        # other variables with the same prefix are not touched
+        self.assertEqual(luks.set_shell_var("OPTS_EXTRA=1\n", "OPTS", new),
+                         "OPTS_EXTRA=1\n" + new + "\n")
+
     def test_port_arg(self):
         self.assertEqual(luks.port_arg("2222"), 2222)
         self.assertEqual(luks.port_arg("65535"), 65535)
@@ -302,59 +318,103 @@ class RhelBackendTests(unittest.TestCase):
         runner = RecordingRunner(rep, read_map)
         return luks.RhelBackend(os_info("almalinux", "rhel"), runner, rep), runner
 
-    def test_paths(self):
-        b, _ = self._backend()
-        self.assertEqual(b.authorized_keys_path(), "/etc/dracut-sshd/authorized_keys")
-        self.assertNotIn("/root/.ssh/authorized_keys", b.authorized_keys_path())
-
-    def test_sshd_module_name_strips_digits(self):
-        b, _ = self._backend()
-        with mock.patch.object(luks.glob, "glob",
-                               return_value=["/usr/lib/dracut/modules.d/46sshd"]):
-            self.assertEqual(b._sshd_module(), "sshd")
-
-    def test_network_module_pick(self):
-        b, _ = self._backend()
-
-        def glob_for(present):
-            def _g(path):
-                name = os.path.basename(path).lstrip("*")
-                return ["/mods/" + name] if name in present else []
-            return _g
-
-        # NetworkManager present -> preferred
-        with mock.patch.object(luks.glob, "glob",
-                               side_effect=glob_for({"network-manager"})):
-            self.assertEqual(b._network_module(), "network-manager")
-
-        # Only systemd-networkd dir, but its binary is absent -> skipped -> None
-        with mock.patch.object(luks.glob, "glob",
-                               side_effect=glob_for({"systemd-networkd"})), \
-                mock.patch.object(luks.os.path, "exists", return_value=False):
-            self.assertIsNone(b._network_module())
-
-        # systemd-networkd dir AND binary present -> used
-        with mock.patch.object(luks.glob, "glob",
-                               side_effect=glob_for({"systemd-networkd"})), \
-                mock.patch.object(luks.os.path, "exists",
-                                  side_effect=lambda p: p == "/usr/lib/systemd/systemd-networkd"):
-            self.assertEqual(b._network_module(), "systemd-networkd")
-
-        # Only legacy network module present
-        with mock.patch.object(luks.glob, "glob",
-                               side_effect=glob_for({"network"})):
-            self.assertEqual(b._network_module(), "network")
-
-    def test_configure_network_content(self):
+    def test_key_file_is_the_one_dracut_sshd_reads(self):
         b, runner = self._backend()
-        b._sshd_module = lambda: "sshd"
-        b._network_module = lambda: "network-manager"
-        b.configure_network("ip=10.0.0.50::10.0.0.1:255.255.255.0::eth0:none", 2222)
-        content = runner.write_map()["/etc/dracut.conf.d/60-luks-ssh-unlock.conf"]
-        self.assertIn('add_dracutmodules+=" sshd "', content)
-        self.assertIn('add_dracutmodules+=" network-manager "', content)
+        # No /root/.ssh/dracut_authorized_keys: the /etc file is used.
+        with mock.patch.object(luks, "path_state", return_value="missing"):
+            self.assertEqual(b.authorized_keys_path(), "/etc/dracut-sshd/authorized_keys")
+        # It exists: dracut-sshd would read it first, so it is the one managed.
+        present = lambda p: "present" if p == b.ROOT_DEDICATED else "missing"  # noqa: E731
+        with mock.patch.object(luks, "path_state", side_effect=present):
+            self.assertEqual(b.authorized_keys_path(), b.ROOT_DEDICATED)
+            b.write_authorized_keys([ALICE])
+        self.assertEqual(list(runner.write_map()), [b.ROOT_DEDICATED])
+        self.assertIn("in preference", runner.reporter.stream.getvalue())
+        # Never root's main authorized_keys.
+        self.assertNotEqual(b.authorized_keys_path(), b.ROOT_MAIN)
+
+    def test_port_is_written_for_the_initramfs_sshd(self):
+        b, runner = self._backend()
+        with mock.patch.object(luks, "read_state", return_value=("missing", None)):
+            b.configure_network(None, 2222)
+        self.assertIn('SSHD_OPTS="-p 2222"', runner.write_map()[b.SYSCONFIG])
+
+    def test_other_sysconfig_lines_survive(self):
+        b, runner = self._backend()
+        existing = 'FOO="bar"\nSSHD_OPTS="-p 99 -o LogLevel=DEBUG"\n'
+        with mock.patch.object(luks, "read_state", return_value=("ok", existing)):
+            b.configure_network(None, 2200)
+            self.assertEqual(b.configured_port(), 99)
+        self.assertEqual(runner.write_map()[b.SYSCONFIG],
+                         'FOO="bar"\nSSHD_OPTS="-p 2200"\n')
+
+    def test_dracut_conf_content(self):
+        b, runner = self._backend()
+        with mock.patch.object(luks, "read_state", return_value=("missing", None)):
+            b.configure_network("ip=10.0.0.50::10.0.0.1:255.255.255.0::eth0:none", 2222)
+        content = runner.write_map()[b.CONF]
+        self.assertIn('add_dracutmodules+=" network "', content)
+        self.assertIn('kernel_cmdline+=" rd.neednet=1 ip=10.0.0.50::10.0.0.1:'
+                      '255.255.255.0::eth0:none "', content)
+        # appended, never assigned: other snippets' kernel_cmdline survives
+        self.assertNotIn('kernel_cmdline="', content)
+        # no module is named that a later package removal could take away
+        self.assertNotIn(" sshd \"", content)
+        self.assertNotIn("network-manager", content)
         self.assertNotIn("systemd-networkd", content)
-        self.assertIn('kernel_cmdline="rd.neednet=1 ip=10.0.0.50', content)
+        # without ip= the network module is still added, the cmdline is not
+        self.assertNotIn("kernel_cmdline", b.dracut_conf(None))
+        self.assertIn('add_dracutmodules+=" network "', b.dracut_conf(None))
+
+    @unittest.skipUnless(shutil.which("bash"), "needs bash")
+    def test_dracut_conf_is_inert_without_the_sshd_module(self):
+        b, _ = self._backend()
+        tmp = tempfile.mkdtemp(prefix="luks-ssh-unlock-test-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        conf = os.path.join(tmp, "60-test.conf")
+        with open(conf, "w") as fh:
+            fh.write(b.dracut_conf("ip=dhcp") + "\n")
+        script = ('dracutbasedir="$1"; add_dracutmodules=" lvm "; kernel_cmdline="quiet"; '
+                  '. "$2"; printf "[%s][%s]" "$add_dracutmodules" "$kernel_cmdline"')
+
+        def source():
+            return subprocess.run(["bash", "-c", script, "bash", tmp, conf],
+                                  stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                  universal_newlines=True)
+        # dracut-sshd not installed: the file changes nothing
+        result = source()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "[ lvm ][quiet]")
+        # installed: the network module and the cmdline are appended
+        os.makedirs(os.path.join(tmp, "modules.d", "46sshd"))
+        result = source()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "[ lvm  network ][quiet rd.neednet=1 ip=dhcp ]")
+
+    def test_fips_systems_get_an_ecdsa_host_key(self):
+        b, runner = self._backend()
+        with mock.patch.object(luks.glob, "glob", return_value=[]), \
+                mock.patch.object(luks, "_read_text", return_value="1\n"):
+            b.ensure_host_key()
+        cmd = runner.flat_runs()[0]
+        self.assertIn("-t ecdsa", cmd)
+        self.assertIn("/etc/ssh/dracut_ssh_host_ecdsa_key", cmd)
+
+    def test_existing_dedicated_host_key_is_kept(self):
+        b, runner = self._backend()
+        with mock.patch.object(luks.glob, "glob",
+                               return_value=["/etc/ssh/dracut_ssh_host_rsa_key"]):
+            self.assertTrue(b.uses_dedicated_host_key())
+            b.ensure_host_key()
+        self.assertEqual(runner.runs, [])
+
+    def test_connect_hint_is_accurate(self):
+        b, _ = self._backend()
+        hint = b.connect_hint(2222)
+        self.assertIn("ssh -p 2222", hint)
+        self.assertIn("systemd-tty-ask-password-agent", hint)
+        self.assertNotIn("changed", hint)
+        self.assertIn("changed", b.connect_hint(22))
 
     def test_end_to_end_dryrun(self):
         read_map = {
@@ -362,14 +422,13 @@ class RhelBackendTests(unittest.TestCase):
             "lsblk": (0, "crypto_LUKS\next4\n", ""),
         }
         b, runner = self._backend(read_map)
-        b._sshd_module = lambda: "sshd"
-        b._network_module = lambda: "network-manager"
         rep = runner.reporter
         args = argparse.Namespace(
             apply=False, pubkey=VALID_PUBKEY, authorized_keys=None, port=2222,
             ip="10.0.0.50/24", gateway="10.0.0.1", interface="eth0",
             dhcp=False, force=False)
-        with mock.patch.object(luks.os.path, "exists", return_value=False):
+        with mock.patch.object(luks.os.path, "exists", return_value=False), \
+                mock.patch.object(luks, "path_state", return_value="missing"):
             rc = luks.run_install(b, runner, rep, b.os, args)
         self.assertEqual(rc, 0)
         flat = runner.flat_runs()
@@ -443,7 +502,8 @@ class DebianBackendTests(unittest.TestCase):
             apply=False, pubkey=VALID_PUBKEY, authorized_keys=None, port=2222,
             ip="10.0.0.50/24", gateway="10.0.0.1", interface="eth0",
             dhcp=False, force=False)
-        with mock.patch.object(luks.os.path, "exists", return_value=False):
+        with mock.patch.object(luks.os.path, "exists", return_value=False), \
+                mock.patch.object(luks, "path_state", return_value="missing"):
             rc = luks.run_install(b, runner, rep, b.os, args)
         self.assertEqual(rc, 0)
         flat = runner.flat_runs()
@@ -470,9 +530,8 @@ class InstallGuardTests(unittest.TestCase):
         rep = make_reporter()
         runner = RecordingRunner(rep, read_map or {"lsblk": (0, "crypto_LUKS\n", "")})
         b = luks.RhelBackend(os_info("almalinux", "rhel"), runner, rep)
-        b._sshd_module = lambda: "sshd"
-        b._network_module = lambda: "network-manager"
-        with mock.patch.object(luks.os.path, "exists", return_value=False):
+        with mock.patch.object(luks.os.path, "exists", return_value=False), \
+                mock.patch.object(luks, "path_state", return_value="missing"):
             return luks.run_install(b, runner, rep, b.os, args), runner
 
     def test_bare_ip_rejected(self):
@@ -524,10 +583,9 @@ class InstallGuardTests(unittest.TestCase):
             runner = RecordingRunner(rep, {"lsblk": (0, "ext4\n", "")})
             runner.apply = True  # the recording methods still execute nothing
             b = luks.RhelBackend(os_info("almalinux", "rhel"), runner, rep)
-            b._sshd_module = lambda: "sshd"
-            b._network_module = lambda: "network-manager"
             with mock.patch.object(luks, "is_root", return_value=True), \
                     mock.patch.object(luks.os.path, "exists", return_value=False), \
+                    mock.patch.object(luks, "path_state", return_value="missing"), \
                     mock.patch.object(luks, "read_state", return_value=("missing", None)):
                 return luks.run_install(b, runner, rep, b.os,
                                         self._args(dhcp=True, force=force)), runner
@@ -544,7 +602,8 @@ class InstallGuardTests(unittest.TestCase):
         b = luks.DebianBackend(os_info("debian"), runner, rep)
         b._conf_dir = lambda: b.NEW_DIR
         args = self._args(no_network=True, port=2200)
-        with mock.patch.object(luks.os.path, "exists", return_value=False):
+        with mock.patch.object(luks.os.path, "exists", return_value=False), \
+                mock.patch.object(luks, "path_state", return_value="missing"):
             rc = luks.run_install(b, runner, rep, b.os, args)
         self.assertEqual(rc, 0)
         wmap = runner.write_map()

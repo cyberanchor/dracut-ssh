@@ -371,6 +371,30 @@ def _read_text(path):
     return read_state(path)[1]
 
 
+def path_state(path):
+    """ "present", "missing" or "denied" (no permission to find out)."""
+    try:
+        os.stat(path)
+        return "present"
+    except (FileNotFoundError, NotADirectoryError):
+        return "missing"
+    except OSError:
+        return "denied"
+
+
+def set_shell_var(text, name, line):
+    """Return shell-style config `text` with the assignment of `name` set to
+    `line`. Every active (uncommented) assignment of the variable is replaced,
+    since the last one would win when the file is sourced; if there is none,
+    `line` is appended. Everything else in the file is kept as it is."""
+    pattern = re.compile(r"^[ \t]*%s=.*$" % re.escape(name), re.M)
+    if pattern.search(text):
+        return pattern.sub(lambda _m: line, text)
+    if text and not text.endswith("\n"):
+        text += "\n"
+    return text + line + "\n"
+
+
 def _fsync_dir(path):
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
@@ -687,6 +711,12 @@ class OsInfo(object):
 # --------------------------------------------------------------------------- #
 # Backends
 # --------------------------------------------------------------------------- #
+_PORT_22_NOTE = (
+    "\nNote: port 22 is also the port of the system's own sshd, which has a "
+    "different host key,\nso your SSH client will report that the key changed. "
+    "Another port avoids that.")
+
+
 class Backend(object):
     family = ""
     pretty = ""
@@ -757,10 +787,16 @@ class RhelBackend(Backend):
     family = "rhel"
     pretty = "dracut + dracut-sshd (OpenSSH in initramfs)"
 
-    AUTH_KEYS = "/etc/dracut-sshd/authorized_keys"
-    HOST_KEY = "/etc/ssh/dracut_ssh_host_ed25519_key"
+    # dracut-sshd takes the first of these that exists (module-setup.sh):
+    ROOT_DEDICATED = "/root/.ssh/dracut_authorized_keys"
+    ETC_DEDICATED = "/etc/dracut-sshd/authorized_keys"
+    ROOT_MAIN = "/root/.ssh/authorized_keys"
+    AUTH_KEYS = ETC_DEDICATED
+    # ... and these host keys instead of the system's, when any exists:
+    HOST_KEY_GLOB = "/etc/ssh/dracut_ssh_host_*_key"
     CONF = "/etc/dracut.conf.d/60-luks-ssh-unlock.conf"
-    MODULES_DIR = "/usr/lib/dracut/modules.d"
+    # Read by the sshd unit inside the initramfs (EnvironmentFile).
+    SYSCONFIG = "/etc/sysconfig/dracut-sshd"
 
     def _pkg_mgr(self):
         for mgr in ("dnf", "yum"):
@@ -782,34 +818,62 @@ class RhelBackend(Backend):
                                desc="install %s" % ", ".join(packages))
 
     def authorized_keys_path(self):
-        return self.AUTH_KEYS
+        """The dedicated key file that dracut-sshd will really read. It
+        prefers /root/.ssh/dracut_authorized_keys, so when that file exists
+        it is the one to manage: keys written to /etc/dracut-sshd would be
+        ignored without any message."""
+        if path_state(self.ROOT_DEDICATED) == "present":
+            return self.ROOT_DEDICATED
+        return self.ETC_DEDICATED
 
     def write_authorized_keys(self, keys):
-        self.runner.ensure_dir("/etc/dracut-sshd", mode=0o755)
-        return self.runner.write_file(self.AUTH_KEYS, "\n".join(keys), mode=0o600,
+        path = self.authorized_keys_path()
+        if path == self.ROOT_DEDICATED:
+            self.reporter.warn("%s exists and dracut-sshd reads it in preference "
+                               "to %s, so the keys go there"
+                               % (self.ROOT_DEDICATED, self.ETC_DEDICATED))
+        else:
+            if path_state(self.ROOT_DEDICATED) == "denied":
+                self.reporter.warn("cannot look into /root/.ssh without root; if %s "
+                                   "exists it takes precedence" % self.ROOT_DEDICATED)
+            self.runner.ensure_dir(os.path.dirname(path), mode=0o755)
+        return self.runner.write_file(path, "\n".join(keys), mode=0o600,
                                       desc="dedicated unlock keys")
 
+    def dedicated_host_keys(self):
+        """The dedicated private host keys that exist (any key type)."""
+        return sorted(glob.glob(self.HOST_KEY_GLOB))
+
+    @staticmethod
+    def _new_host_key_type():
+        # Ed25519 is not available in FIPS mode; ECDSA P-256 is.
+        fips = (_read_text("/proc/sys/crypto/fips_enabled") or "").strip() == "1"
+        return "ecdsa" if fips else "ed25519"
+
     def ensure_host_key(self):
-        if os.path.exists(self.HOST_KEY):
-            return "dedicated initramfs host key already present: %s" % self.HOST_KEY
+        existing = self.dedicated_host_keys()
+        if existing:
+            return ("dedicated initramfs host key already present: %s"
+                    % ", ".join(existing))
+        ktype = self._new_host_key_type()
+        path = self.HOST_KEY_GLOB.replace("*", ktype)
         self.runner.run(
-            ["ssh-keygen", "-t", "ed25519", "-N", "", "-C",
-             "luks-ssh-unlock initramfs host key", "-f", self.HOST_KEY],
-            desc="generate dedicated initramfs host key (%s)" % self.HOST_KEY,
+            ["ssh-keygen", "-q", "-t", ktype, "-N", "", "-C",
+             "%s initramfs host key" % PROG, "-f", path],
+            desc="generate dedicated initramfs host key (%s)" % path,
         )
         return ("dracut-sshd uses /etc/ssh/dracut_ssh_host_*_key when present, "
                 "so the system host keys stay out of the initramfs")
 
     def uses_dedicated_host_key(self):
-        return os.path.exists(self.HOST_KEY)
+        return bool(self.dedicated_host_keys())
 
     def host_key_fingerprints(self):
         out = []
-        pub = self.HOST_KEY + ".pub"
-        if os.path.exists(pub):
-            rc, so, _ = self.runner.read(["ssh-keygen", "-lf", pub])
+        for key in self.dedicated_host_keys():
+            rc, so, _ = self.runner.read(["ssh-keygen", "-lf", key + ".pub"])
             out.append(("initramfs (dedicated)", so.strip() if rc == 0 else "unreadable"))
-        else:
+        if not out:
             out.append(("initramfs (dedicated)", "not yet generated"))
             sys_pub = "/etc/ssh/ssh_host_ed25519_key.pub"
             if os.path.exists(sys_pub):
@@ -818,48 +882,51 @@ class RhelBackend(Backend):
                             so.strip() if rc == 0 else "unreadable"))
         return out
 
-    def _network_module(self):
-        """Pick a network dracut module that actually exists, so we never add a
-        module dracut cannot find (which makes dracut exit 1)."""
-        candidates = [
-            ("network-manager", "*network-manager"),
-            ("systemd-networkd", "*systemd-networkd"),
-            ("network", "*network"),
-        ]
-        for name, pattern in candidates:
-            if glob.glob(os.path.join(self.MODULES_DIR, pattern)):
-                if name == "systemd-networkd" and not os.path.exists(
-                        "/usr/lib/systemd/systemd-networkd"):
-                    # module dir exists but the binary does not -> would fail
-                    continue
-                return name
-        return None
+    def dracut_conf(self, ip_param):
+        """The dracut.conf.d snippet, a file dracut sources as shell.
 
-    def _sshd_module(self):
-        for d in glob.glob(os.path.join(self.MODULES_DIR, "*sshd")):
-            base = os.path.basename(d)
-            return re.sub(r"^\d+", "", base)  # "46sshd" -> "sshd"
-        return None
-
-    def configure_network(self, ip_param, port):
+        dracut-sshd adds itself to every image (its check() returns 0) but
+        does not depend on a network module, so the generic "network" module
+        is added here: it selects whatever this system uses (NetworkManager,
+        systemd-networkd, legacy scripts). kernel_cmdline is appended to, not
+        assigned, so settings of other snippets survive. The whole block is
+        conditional on the sshd module being installed: dracut aborts when a
+        module named in add_dracutmodules is missing, and a leftover copy of
+        this file must never be able to break a kernel update."""
         lines = [
             "# Managed by %s %s - remote LUKS unlock over SSH." % (PROG, VERSION),
             "# Remove this file and rebuild the initramfs to undo.",
+            "#",
+            "# Inert unless the dracut-sshd module is installed, so a leftover",
+            "# copy cannot make dracut fail on a missing module.",
+            'if compgen -G "${dracutbasedir:-/usr/lib/dracut}/modules.d/[0-9][0-9]sshd"'
+            ' > /dev/null; then',
+            '    add_dracutmodules+=" network "',
         ]
-        sshd_mod = self._sshd_module()
-        net_mod = self._network_module()
-        if sshd_mod:
-            lines.append('add_dracutmodules+=" %s "' % sshd_mod)
-        if net_mod:
-            lines.append('add_dracutmodules+=" %s "' % net_mod)
-        else:
-            self.reporter.warn(
-                "no usable dracut network module found; the initramfs may not "
-                "bring up networking. Install NetworkManager-based dracut support.")
         if ip_param:
-            lines.append('kernel_cmdline="rd.neednet=1 %s"' % ip_param)
-        return self.runner.write_file(self.CONF, "\n".join(lines), mode=0o644,
-                                      desc="dracut config")
+            lines.append('    kernel_cmdline+=" rd.neednet=1 %s "' % ip_param)
+        lines.append("fi")
+        return "\n".join(lines)
+
+    def configure_network(self, ip_param, port):
+        # 1. The port. The sshd unit of dracut-sshd starts sshd with
+        #    $SSHD_OPTS from this file, which the module copies into the
+        #    image; without it sshd listens on 22 whatever --port says.
+        state, text = read_state(self.SYSCONFIG)
+        if state != "ok":
+            text = "# Options for the sshd that runs inside the initramfs (%s).\n" % PROG
+        body = set_shell_var(text, "SSHD_OPTS", 'SSHD_OPTS="-p %d"' % port)
+        self.runner.write_file(self.SYSCONFIG, body, mode=0o644,
+                               desc="initramfs sshd options")
+        # 2. The network stack and, when managed here, the ip= settings.
+        return self.runner.write_file(self.CONF, self.dracut_conf(ip_param),
+                                      mode=0o644, desc="dracut config")
+
+    def configured_port(self):
+        """The port set for the initramfs sshd, or None if it is not set."""
+        m = re.search(r'^[ \t]*SSHD_OPTS=.*?-p[ \t]*(\d+)', _read_text(self.SYSCONFIG) or "",
+                      re.M)
+        return int(m.group(1)) if m else None
 
     def configured_cmdline(self):
         text = _read_text(self.CONF) or ""
@@ -897,10 +964,15 @@ class RhelBackend(Backend):
         return found, path
 
     def connect_hint(self, port):
-        return (
-            "After reboot, connect and you will be prompted for the passphrase:\n"
+        # dracut-sshd does not ask by itself: its motd tells the user to run
+        # the agent, and the command is put into the shell history.
+        hint = (
+            "After the next reboot the machine waits for the passphrase. Connect:\n"
             "  ssh -p %d root@<server-ip>\n"
-            "(dracut-sshd runs the systemd ask-password agent on login.)" % port)
+            "and at the initramfs-ssh prompt run (arrow-up recalls it):\n"
+            "  systemd-tty-ask-password-agent\n"
+            "The session ends by itself once the disk is unlocked." % port)
+        return hint + (_PORT_22_NOTE if port == 22 else "")
 
 
 class DebianBackend(Backend):
@@ -1036,11 +1108,12 @@ class DebianBackend(Backend):
         return found, path
 
     def connect_hint(self, port):
-        return (
-            "After reboot, connect and run the unlock helper:\n"
+        hint = (
+            "After the next reboot the machine waits for the passphrase. Connect:\n"
             "  ssh -p %d root@<server-ip>\n"
-            "  # at the dropbear prompt:\n"
+            "and at the prompt run:\n"
             "  cryptroot-unlock" % port)
+        return hint + (_PORT_22_NOTE if port == 22 else "")
 
 
 def make_backend(os_info, runner, reporter):
