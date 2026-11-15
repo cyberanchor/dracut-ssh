@@ -63,6 +63,8 @@ class RecordingRunner(luks.Runner):
         self.writes = []   # (path, content, mode)
         self.runs = []     # argv list
         self.dirs = []     # path
+        self.events = []   # ("run", command) / ("write", path), in order
+        self.kept = []     # paths written with rollback=False
 
     def read(self, argv):
         self.reporter.cmd(argv)  # echoed like the real Runner does
@@ -74,14 +76,18 @@ class RecordingRunner(luks.Runner):
 
     def run(self, argv, desc=None, env=None):
         self.runs.append(list(argv))
+        self.events.append(("run", argv[0]))
         return ""
 
     def ensure_dir(self, path, mode=0o755, desc=None):
         self.dirs.append(path)
         return True
 
-    def write_file(self, path, content, mode=0o644, desc=None):
+    def write_file(self, path, content, mode=0o644, desc=None, rollback=True):
         self.writes.append((path, content, mode))
+        self.events.append(("write", path))
+        if not rollback:
+            self.kept.append(path)
         return True
 
     # convenience
@@ -1207,6 +1213,140 @@ class VerificationOutcomeTests(unittest.TestCase):
         self.assertIn("Initramfs images not inspected", text)
         self.assertIn("run as root", text)
         self.assertNotIn("would fail", text)
+
+
+class InstallOrderAndRollbackTests(unittest.TestCase):
+    """The order of the steps, and what a failed run leaves behind."""
+
+    ARGS = dict(apply=False, pubkey=ALICE, authorized_keys=None, port=2222,
+                ip="10.0.0.50/24", gateway="10.0.0.1", interface="eth0",
+                dhcp=False, force=False)
+
+    def _dry_install(self, backend_class, os_id):
+        rep = make_reporter()
+        runner = RecordingRunner(rep, {"lsblk": (0, "crypto_LUKS\n", ""),
+                                       "rpm -q": (1, "", ""), "dpkg-query": (1, "", "")})
+        b = stub_system(backend_class(os_info(os_id), runner, rep))
+        if backend_class is luks.DebianBackend:
+            b._conf_dir = lambda: b.NEW_DIR
+        with mock.patch.object(luks, "path_state", return_value="missing"), \
+                mock.patch.object(luks, "read_state", return_value=("missing", None)), \
+                mock.patch.object(luks.glob, "glob", return_value=[]):
+            rc = luks.run_install(b, runner, rep, b.os, argparse.Namespace(**self.ARGS))
+        self.assertEqual(rc, 0, rep.stream.getvalue())
+        return b, runner
+
+    def test_rhel_puts_the_keys_in_place_before_the_package(self):
+        # dracut-sshd includes itself in every image as soon as it is installed
+        # and would take root's keys and the system's host keys if the
+        # dedicated ones were not there yet.
+        b, runner = self._dry_install(luks.RhelBackend, "almalinux")
+        self.assertEqual(runner.events, [
+            ("write", b.ETC_DEDICATED),
+            ("run", "ssh-keygen"),
+            ("run", "dnf"),
+            ("write", b.SYSCONFIG),
+            ("write", b.CONF),
+        ])
+
+    def test_debian_changes_the_kernel_command_line_last(self):
+        b, runner = self._dry_install(luks.DebianBackend, "debian")
+        self.assertEqual(runner.events, [
+            ("run", "apt-get"),
+            ("write", "/etc/dropbear/initramfs/authorized_keys"),
+            ("write", "/etc/dropbear/initramfs/dropbear.conf"),
+            ("run", "update-initramfs"),
+            ("write", b.GRUB_DROPIN),
+            ("run", "update-grub"),
+        ])
+
+    def test_debian_leaves_the_command_line_alone_when_the_images_are_bad(self):
+        rep = make_reporter()
+        runner = RecordingRunner(rep, {"dpkg-query": (0, "install ok installed", "")})
+        b = stub_system(luks.DebianBackend(os_info("debian"), runner, rep))
+        b._conf_dir = lambda: b.NEW_DIR
+        b.rebuild_and_verify = lambda: [("6.1.0-13-amd64", "/boot/initrd.img-6.1.0-13-amd64",
+                                         ["dropbear is not in the image"])]
+        with mock.patch.object(luks, "read_state", return_value=("missing", None)):
+            results = b.apply_install([ALICE], IP, 2222)
+        self.assertTrue(results[0][2])
+        self.assertNotIn(b.GRUB_DROPIN, runner.write_map())
+        self.assertNotIn("update-grub", runner.flat_runs())
+
+    def test_only_the_key_file_survives_a_rollback(self):
+        for backend_class, os_id in ((luks.RhelBackend, "almalinux"),
+                                     (luks.DebianBackend, "debian")):
+            b, runner = self._dry_install(backend_class, os_id)
+            self.assertEqual(runner.kept, [b.authorized_keys_path()], os_id)
+
+    # -- the real Runner: what rollback() does to files -------------------- #
+    def _tmp(self):
+        tmp = tempfile.mkdtemp(prefix="luks-ssh-unlock-test-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        return tmp
+
+    def test_rollback_restores_changed_files_and_removes_created_ones(self):
+        tmp = self._tmp()
+        existing = os.path.join(tmp, "existing.conf")
+        created = os.path.join(tmp, "created.conf")
+        keys = os.path.join(tmp, "authorized_keys")
+        with open(existing, "w") as fh:
+            fh.write("before\n")
+        runner = luks.Runner(make_reporter(), apply=True)
+        runner.write_file(existing, "after")
+        runner.write_file(created, "new")
+        runner.write_file(created, "new, second write")
+        runner.write_file(keys, ALICE, mode=0o600, rollback=False)
+        undone = runner.rollback()
+        self.assertEqual(sorted(set(undone)), [created, existing])
+        with open(existing) as fh:
+            self.assertEqual(fh.read(), "before\n")
+        self.assertFalse(os.path.exists(created))
+        with open(keys) as fh:
+            self.assertEqual(fh.read(), ALICE + "\n")
+        # the backups were used up by the restore; nothing else is left over
+        self.assertEqual(sorted(os.listdir(tmp)), ["authorized_keys", "existing.conf"])
+        self.assertEqual(runner.rollback(), [])
+
+    def _failing_install(self, error):
+        tmp = self._tmp()
+        conf = os.path.join(tmp, "60-luks-ssh-unlock.conf")
+        keys = os.path.join(tmp, "authorized_keys")
+        rep = make_reporter()
+        runner = luks.Runner(rep, apply=True)
+        b = stub_system(luks.RhelBackend(os_info("almalinux", "rhel"), runner, rep))
+
+        def apply_install(key_lines, ip_param, port):
+            runner.write_file(keys, "\n".join(key_lines), mode=0o600, rollback=False)
+            runner.write_file(conf, "add_dracutmodules+=\" network \"")
+            raise error
+        b.apply_install = apply_install
+        args = dict(self.ARGS, apply=True, ip=None, gateway=None, interface=None, dhcp=True)
+        with mock.patch.object(luks, "is_root", return_value=True), \
+                mock.patch.object(luks, "detect_luks", return_value=(True, "test")):
+            rc = luks.run_install(b, runner, rep, b.os, argparse.Namespace(**args))
+        return rc, rep.stream.getvalue(), conf, keys
+
+    def test_failed_install_rolls_the_settings_back(self):
+        rc, text, conf, keys = self._failing_install(
+            luks.OpError("the new image for kernel 5.14 failed the check"))
+        self.assertEqual(rc, 1)
+        self.assertFalse(os.path.exists(conf))      # would influence later builds
+        self.assertTrue(os.path.exists(keys))       # harmless, and protective
+        self.assertIn("rolled back", text)
+        self.assertIn("NOT set up", text)
+        self.assertNotIn("Next steps", text)
+
+    def test_a_full_disk_ends_in_a_message_not_a_traceback(self):
+        rc, text, conf, _keys = self._failing_install(
+            OSError(28, "No space left on device", "/etc/sysconfig/dracut-sshd"))
+        self.assertEqual(rc, 1)
+        self.assertIn("No space left on device", text)
+        self.assertFalse(os.path.exists(conf))
+
+    def test_interrupt_rolls_back_too(self):
+        with self.assertRaises(KeyboardInterrupt):
+            self._failing_install(KeyboardInterrupt())
 
 
 class SafeRebuildTests(unittest.TestCase):

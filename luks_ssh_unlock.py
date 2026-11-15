@@ -216,6 +216,27 @@ class Runner(object):
     def __init__(self, reporter, apply=False):
         self.reporter = reporter
         self.apply = apply
+        # (path, backup or None, may be rolled back) for every file changed.
+        self.journal = []
+
+    def rollback(self):
+        """Undo the file changes of this run that were made with
+        rollback=True, newest first: a changed file gets its previous content
+        back, a created one is removed. Returns the paths that were undone."""
+        undone = []
+        for path, backup, wanted in reversed(self.journal):
+            if not wanted:
+                continue
+            try:
+                if backup:
+                    os.replace(backup, path)
+                else:
+                    os.unlink(path)
+                undone.append(path)
+            except OSError as exc:
+                self.reporter.warn("could not undo the change to %s: %s" % (path, exc))
+        self.journal = []
+        return undone
 
     # -- reads: always executed -------------------------------------------- #
     def read(self, argv):
@@ -286,14 +307,16 @@ class Runner(object):
         self.reporter.ok("created %s" % (desc or path))
         return True
 
-    def write_file(self, path, content, mode=0o644, desc=None):
+    def write_file(self, path, content, mode=0o644, desc=None, rollback=True):
         """Write `content` to `path` atomically, with mode `mode`.
 
         Returns True when the file was (or, in a dry run, would be) changed
         and False when it is already current: an unchanged file is neither
         rewritten nor backed up, so repeated runs leave no trail. A file that
         does change is backed up first, and if the backup cannot be made the
-        original is left untouched (OpError)."""
+        original is left untouched (OpError). The change is recorded so that
+        rollback() can undo it; pass rollback=False for files that should
+        survive a failed run."""
         if not content.endswith("\n"):
             content += "\n"
         data = content.encode("utf-8")
@@ -334,6 +357,7 @@ class Runner(object):
                 pass
             raise
         _fsync_dir(parent)
+        self.journal.append((path, backup, rollback))
         msg = "wrote %s" % (desc or path)
         if backup:
             msg += " (backup: %s)" % backup
@@ -918,6 +942,22 @@ class Backend(object):
         """Things the user should know once the install has succeeded."""
         return []
 
+    def install_missing_packages(self):
+        missing = self.missing_packages()
+        if missing:
+            self.install_packages(missing)
+        else:
+            self.reporter.ok("required packages already installed")
+
+    def write_keys_step(self, keys):
+        _report_replaced_keys(self.reporter, self.authorized_keys_path(), keys)
+        self.write_authorized_keys(keys)
+
+    def apply_install(self, keys, ip_param, port):
+        """Carry out the install in the order that is safe for this backend
+        and return what rebuild_and_verify() returned."""
+        raise NotImplementedError
+
     # -- post-install hint ------------------------------------------------- #
     def connect_hint(self, port):
         raise NotImplementedError
@@ -1057,7 +1097,7 @@ class RhelBackend(Backend):
                                    "exists it takes precedence" % self.ROOT_DEDICATED)
             self.runner.ensure_dir(os.path.dirname(path), mode=0o755)
         return self.runner.write_file(path, "\n".join(keys), mode=0o600,
-                                      desc="dedicated unlock keys")
+                                      desc="dedicated unlock keys", rollback=False)
 
     def dedicated_host_keys(self):
         """The dedicated private host keys that exist (any key type)."""
@@ -1268,6 +1308,26 @@ class RhelBackend(Backend):
                 _remove_quiet(path)
         return [(kver, image, []) for kver, image in targets]
 
+    def apply_install(self, keys, ip_param, port):
+        """Keys and host key first, the package after them.
+
+        dracut-sshd adds itself to every image from the moment it is
+        installed, and without dedicated files it takes root's
+        authorized_keys and the system's host keys. With the dedicated files
+        already in place there is no such window, whatever fails later, and
+        the settings written afterwards are inert without the package."""
+        step = self.reporter.step
+        step("Unlock keys")
+        self.write_keys_step(keys)
+        step("Initramfs host key")
+        self.reporter.ok(self.ensure_host_key())
+        step("Packages")
+        self.install_missing_packages()
+        step("SSH and network settings")
+        self.configure_network(ip_param, port)
+        step("Rebuild and verify the initramfs")
+        return self.rebuild_and_verify()
+
     def after_install_notes(self):
         return ["The images that were replaced are kept in /boot as *%s; delete "
                 "them once a reboot with a remote unlock has worked."
@@ -1442,7 +1502,7 @@ class DebianBackend(Backend):
         self.runner.ensure_dir(d, mode=0o755)
         return self.runner.write_file(
             os.path.join(d, "authorized_keys"), "\n".join(keys), mode=0o600,
-            desc="dedicated unlock keys")
+            desc="dedicated unlock keys", rollback=False)
 
     def ensure_host_key(self):
         # dropbear-initramfs generates and manages its own host keys, separate
@@ -1485,11 +1545,11 @@ class DebianBackend(Backend):
         d = self._conf_dir()
         return os.path.join(d, "config" if d == self.OLD_DIR else "dropbear.conf")
 
-    def configure_network(self, ip_param, port):
-        # 1. Dropbear options: -I idle timeout, -j/-k no port forwarding,
-        #    -p port, -s no password logins. The file is a conffile of the
-        #    package with other settings in it (IFDOWN, the shutdown
-        #    timeout), so only this one variable is changed.
+    def configure_ssh(self, port):
+        """Dropbear options: -I idle timeout, -j/-k no port forwarding, -p
+        port, -s no password logins. The file is a conffile of the package
+        with other settings in it (IFDOWN, the shutdown timeout), so only
+        this one variable is changed."""
         d = self._conf_dir()
         self.runner.ensure_dir(d, mode=0o755)
         conf = self._conf_file()
@@ -1498,17 +1558,46 @@ class DebianBackend(Backend):
             text = "# Options for dropbear inside the initramfs (%s).\n" % PROG
         body = set_shell_var(text, "DROPBEAR_OPTIONS",
                              'DROPBEAR_OPTIONS="-I 600 -j -k -p %d -s"' % port)
-        self.runner.write_file(conf, body, mode=0o644, desc="dropbear options")
-        # 2. ip= on the kernel command line, via a grub.d drop-in (sourced by
-        #    grub-mkconfig on Debian/Ubuntu), then regenerate grub.cfg.
+        return self.runner.write_file(conf, body, mode=0o644, desc="dropbear options")
+
+    def configure_boot_network(self, ip_param):
+        """ip= on the kernel command line, through a grub.d drop-in (sourced
+        by grub-mkconfig on Debian and Ubuntu), then a new grub.cfg."""
+        dropin = ('# Managed by %s %s\n'
+                  'GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX %s"\n'
+                  % (PROG, VERSION, ip_param))
+        self.runner.write_file(self.GRUB_DROPIN, dropin, mode=0o644,
+                               desc="kernel ip= drop-in")
+        return self._update_grub()
+
+    def configure_network(self, ip_param, port):
+        self.configure_ssh(port)
         if ip_param:
-            dropin = ('# Managed by %s %s\n'
-                      'GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX %s"\n'
-                      % (PROG, VERSION, ip_param))
-            self.runner.write_file(self.GRUB_DROPIN, dropin, mode=0o644,
-                                   desc="kernel ip= drop-in")
-            self._update_grub()
+            self.configure_boot_network(ip_param)
         return True
+
+    def apply_install(self, keys, ip_param, port):
+        """Packages first: which directory and file names apply is only known
+        once dropbear-initramfs is installed. It never uses the system's keys,
+        so nothing is exposed in between. ip= goes on the kernel command line
+        last, after the images have passed the check: a failed install must
+        not leave a changed boot command line behind."""
+        step = self.reporter.step
+        step("Packages")
+        self.install_missing_packages()
+        step("Unlock keys")
+        self.write_keys_step(keys)
+        step("Initramfs host key")
+        self.reporter.ok(self.ensure_host_key())
+        step("SSH settings")
+        self.configure_ssh(port)
+        step("Rebuild and verify the initramfs")
+        results = self.rebuild_and_verify()
+        broken = results is not None and (not results or any(p for _k, _i, p in results))
+        if ip_param is not None and not broken:
+            step("Boot network")
+            self.configure_boot_network(ip_param)
+        return results
 
     def _update_grub(self):
         command = self._grub_command()
@@ -1847,6 +1936,18 @@ def _report_replaced_keys(reporter, path, new_keys):
                       % (path, len(dropped), ", ".join(key_label(k) for k in dropped)))
 
 
+def _undo_settings(runner, reporter):
+    """After a failed install: take back the settings this run wrote, so that
+    nothing half-configured influences the next initramfs build. The unlock
+    keys and the host key stay; on their own they change nothing, and with
+    them in place the SSH package can never fall back to the system's keys."""
+    undone = runner.rollback()
+    if undone:
+        reporter.warn("rolled back the settings written by this run: %s"
+                      % ", ".join(undone))
+    reporter.err("the install did not complete; remote unlock is NOT set up")
+
+
 def run_install(backend, runner, reporter, os_info, args):
     reporter.section("Install plan: remote LUKS unlock over SSH")
     reporter.out("  system : %s" % os_info.pretty)
@@ -1917,38 +2018,19 @@ def run_install(backend, runner, reporter, os_info, args):
         reporter.warn("no LUKS volume detected (%s)" % detail)
 
     backend.skip_space_check = bool(getattr(args, "skip_space_check", False))
+    if ip_param is not None:
+        reporter.out("  network: %s" % ip_param)
     try:
-        # 1. packages
-        reporter.step("Packages")
-        missing = backend.missing_packages()
-        if missing:
-            backend.install_packages(missing)
-        else:
-            reporter.ok("required packages already installed")
-
-        # 2. dedicated unlock keys
-        reporter.step("Unlock keys")
-        _report_replaced_keys(reporter, backend.authorized_keys_path(), keys)
-        backend.write_authorized_keys(keys)
-
-        # 3. dedicated initramfs host key
-        reporter.step("Initramfs host key")
-        note = backend.ensure_host_key()
-        reporter.ok(note)
-
-        # 4. SSH port and boot networking. Always run: the port and the
-        #    initramfs modules are needed even when ip= is managed elsewhere.
-        reporter.step("SSH and network settings")
-        if ip_param is not None:
-            reporter.out("  ip parameter: %s" % ip_param)
-        backend.configure_network(ip_param, args.port)
-
-        # 5. rebuild the initramfs images and check each of them
-        reporter.step("Rebuild and verify the initramfs")
-        results = backend.rebuild_and_verify()
-
-    except OpError as exc:
+        # The order of the steps differs per backend; see apply_install().
+        results = backend.apply_install(keys, ip_param, args.port)
+    except KeyboardInterrupt:
+        _undo_settings(runner, reporter)
+        raise
+    except (OpError, OSError) as exc:
+        # OSError too: a full disk or a read-only /etc must end in a message
+        # and a clean state, not in a traceback half way through.
         reporter.err(str(exc))
+        _undo_settings(runner, reporter)
         return 1
 
     # A build that exits 0 proves nothing: dracut ignores a module that
