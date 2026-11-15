@@ -39,9 +39,18 @@ from unittest import mock
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import luks_ssh_unlock as luks  # noqa: E402
 
-VALID_PUBKEY = ("ssh-ed25519 "
-                "AAAAC3NzaC1lZDI1NTE5AAAAICnotarealkeyjustvalidbase64 "
-                "unlock@test")
+# Real public keys (their private halves were discarded right after creation).
+ALICE = ("ssh-ed25519 "
+         "AAAAC3NzaC1lZDI1NTE5AAAAIITy7lIMPtPGi6gyUE8evigaR1ms0pflUJbw9n4I9gzY "
+         "alice@laptop")
+BOB = ("ssh-ed25519 "
+       "AAAAC3NzaC1lZDI1NTE5AAAAIMpEq6MqcMZgr/Ga5cDOyb57lxqzhSnaZEiWt+BUNUju "
+       "bob@laptop")
+CAROL = ("ecdsa-sha2-nistp256 "
+         "AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBCRcr+Ae9RwazX1t"
+         "YMwOOsu2Qst2owglypFl0zcjDDM6+OtqzkrJZptjEPyh88aiVgQf7x5gxxzr5vKC9jZy"
+         "I9A= carol@desk")
+VALID_PUBKEY = ALICE
 
 
 class RecordingRunner(luks.Runner):
@@ -159,21 +168,132 @@ class HelperTests(unittest.TestCase):
                          "ip=:::::eth0:dhcp")
         self.assertEqual(luks.build_ip_cmdline(None, None, None, True), "ip=dhcp")
 
-    def test_validate_pubkey(self):
-        self.assertIsNotNone(luks.validate_pubkey(VALID_PUBKEY))
-        self.assertIsNotNone(luks.validate_pubkey(
-            "ssh-rsa AAAAB3NzaC1yc2EAAAADAQABvalidbase64 a@b"))
-        self.assertIsNotNone(luks.validate_pubkey(
-            "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHA256valid x"))
-        # first valid line wins, comments ignored
+    def test_port_arg(self):
+        self.assertEqual(luks.port_arg("2222"), 2222)
+        self.assertEqual(luks.port_arg("65535"), 65535)
+        for bad in ("0", "70000", "-5", "abc", "22.5", ""):
+            with self.assertRaises(argparse.ArgumentTypeError, msg=bad):
+                luks.port_arg(bad)
+
+
+class KeyParsingTests(unittest.TestCase):
+    def test_every_key_is_kept(self):
+        keys, errors = luks.parse_pubkeys("\n".join([ALICE, BOB, CAROL]) + "\n")
+        self.assertEqual(keys, [ALICE, BOB, CAROL])
+        self.assertEqual(errors, [])
+
+    def test_duplicates_comments_and_bom_are_handled(self):
+        same_key_other_comment = " ".join(ALICE.split()[:2]) + " alice@work"
+        text = "﻿# team keys\n\n%s\n%s\n" % (ALICE, same_key_other_comment)
+        keys, errors = luks.parse_pubkeys(text)
+        self.assertEqual(keys, [ALICE])
+        self.assertEqual(errors, [])
+
+    def test_options_are_accepted_and_kept(self):
+        line = 'command="cryptroot-unlock",no-port-forwarding ' + ALICE
+        spaced = 'command="echo hello world" ' + BOB
+        keys, errors = luks.parse_pubkeys(line + "\n" + spaced)
+        self.assertEqual(keys, [line, spaced])
+        self.assertEqual(errors, [])
+        self.assertEqual(luks.key_ident(line), luks.key_ident(ALICE))
+        self.assertEqual(luks.key_label(spaced), "bob@laptop")
+
+    def test_dsa_is_rejected_with_a_reason(self):
+        keys, errors = luks.parse_pubkeys("ssh-dss AAAAB3NzaC1kc3MAAACBAJ dsa@old")
+        self.assertEqual(keys, [])
+        self.assertEqual(len(errors), 1)
+        self.assertIn("DSA", errors[0])
+
+    def test_garbage_is_reported_never_skipped(self):
+        wrong_type = "ssh-ed25519 " + CAROL.split()[1] + " mislabelled"
+        for bad in ("not-a-key", "ssh-ed25519", "ssh-ed25519 !!!notbase64!!!",
+                    "ssh-ed25519 AAAA", wrong_type):
+            keys, errors = luks.parse_pubkeys(ALICE + "\n" + bad)
+            self.assertEqual(keys, [ALICE], bad)
+            self.assertEqual(len(errors), 1, bad)
+            self.assertIn("line 2", errors[0])
+
+    def test_key_forbids_pty(self):
+        self.assertTrue(luks.key_forbids_pty("no-pty " + ALICE))
+        self.assertTrue(luks.key_forbids_pty("restrict " + ALICE))
+        self.assertFalse(luks.key_forbids_pty("restrict,pty " + ALICE))
+        self.assertFalse(luks.key_forbids_pty('command="x no-pty y" ' + ALICE))
+        self.assertFalse(luks.key_forbids_pty(ALICE))
+
+    def test_collect_keys_merges_strings_and_files(self):
+        tmp = tempfile.mkdtemp(prefix="luks-ssh-unlock-test-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        team = os.path.join(tmp, "team.pub")
+        with open(team, "w") as fh:
+            fh.write(BOB + "\n" + CAROL + "\n" + ALICE + "\n")
+        keys, errors = luks.collect_keys([ALICE], [team])
+        self.assertEqual(keys, [ALICE, BOB, CAROL])
+        self.assertEqual(errors, [])
+
+    def test_collect_keys_reports_bad_sources(self):
+        tmp = tempfile.mkdtemp(prefix="luks-ssh-unlock-test-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        empty = os.path.join(tmp, "empty.pub")
+        open(empty, "w").close()
+        keys, errors = luks.collect_keys(["not-a-key"],
+                                         [empty, os.path.join(tmp, "missing.pub")])
+        self.assertEqual(keys, [])
+        self.assertEqual(len(errors), 3)
+
+
+class NetworkPlanTests(unittest.TestCase):
+    def test_valid_plans(self):
+        plan = luks.build_network_plan
         self.assertEqual(
-            luks.validate_pubkey("# a comment\n\n" + VALID_PUBKEY),
-            VALID_PUBKEY)
-        # rejections
-        self.assertIsNone(luks.validate_pubkey("not-a-key"))
-        self.assertIsNone(luks.validate_pubkey(""))
-        self.assertIsNone(luks.validate_pubkey("ssh-ed25519"))
-        self.assertIsNone(luks.validate_pubkey("ssh-ed25519 !!!notbase64!!!"))
+            plan("10.0.0.50/24", "10.0.0.1", "eth0"),
+            ("ip=10.0.0.50::10.0.0.1:255.255.255.0::eth0:none", []))
+        self.assertEqual(plan("10.0.0.50/24", None, "ens3")[0],
+                         "ip=10.0.0.50:::255.255.255.0::ens3:none")
+        self.assertEqual(plan(dhcp=True), ("ip=dhcp", []))
+        self.assertEqual(plan(interface="eth0", dhcp=True), ("ip=:::::eth0:dhcp", []))
+        self.assertEqual(plan(), (None, []))
+
+    def test_warnings(self):
+        _, warnings = luks.build_network_plan("192.0.2.7/32", None, "eth0")
+        self.assertEqual(len(warnings), 1)
+        _, warnings = luks.build_network_plan("10.0.0.5/24", "192.168.9.1", "eth0")
+        self.assertEqual(len(warnings), 1)
+        # an on-link gateway for a /32 is the normal VPS setup: no warning
+        self.assertEqual(
+            luks.build_network_plan("192.0.2.7/32", "172.31.1.1", "eth0")[1], [])
+
+    def test_wrong_values_are_rejected(self):
+        cases = [
+            dict(ip="10.0.0.50", interface="eth0"),                 # no prefix
+            dict(ip="2001:db8::5/64", interface="eth0"),            # IPv6
+            dict(ip="10.0.0.50/24"),                                # no interface
+            dict(ip="10.0.0.0/24", interface="eth0"),               # network address
+            dict(ip="10.0.0.255/24", interface="eth0"),             # broadcast address
+            dict(ip="10.0.0.5/24", gateway="not-an-ip", interface="eth0"),
+            dict(ip="10.0.0.5/24", gateway="10.0.0.l", interface="eth0"),
+            dict(ip="10.0.0.5/24", gateway="10.0.0.5", interface="eth0"),
+            dict(ip="10.0.0.5/24", interface="eth0", dhcp=True),    # both
+            dict(dhcp=True, gateway="10.0.0.1"),                    # gateway + dhcp
+            dict(gateway="10.0.0.1"),                               # nothing to apply to
+            dict(interface="eth0"),
+            dict(dhcp=True, interface="eth0 rd.break"),             # extra kernel arg
+            dict(dhcp=True, interface="eth0:1"),
+            dict(dhcp=True, interface="a-very-long-interface-name"),
+            dict(dhcp=True, interface=""),
+        ]
+        for kw in cases:
+            with self.assertRaises(ValueError, msg=str(kw)):
+                luks.build_network_plan(**kw)
+
+    def test_shell_code_cannot_reach_the_config(self):
+        evil = 'eth0"; echo INJECTED >&2; "'
+        for kw in (dict(dhcp=True, interface=evil),
+                   dict(ip="10.0.0.5/24", gateway="10.0.0.1", interface=evil),
+                   dict(ip="10.0.0.5/24", gateway='10.0.0.1"; id; "', interface="eth0"),
+                   dict(ip="10.0.0.5/24", gateway="$(id)", interface="eth0"),
+                   dict(dhcp=True, interface="`id`")):
+            with self.assertRaises(ValueError, msg=str(kw)):
+                luks.build_network_plan(**kw)
 
 
 class RhelBackendTests(unittest.TestCase):
@@ -356,23 +476,122 @@ class InstallGuardTests(unittest.TestCase):
             return luks.run_install(b, runner, rep, b.os, args), runner
 
     def test_bare_ip_rejected(self):
-        rc, runner = self._run(self._args(ip="10.0.0.50"))
+        rc, runner = self._run(self._args(ip="10.0.0.50", interface="eth0"))
         self.assertEqual(rc, 1)
         self.assertEqual(runner.writes, [])
 
     def test_ipv6_rejected(self):
-        rc, _ = self._run(self._args(ip="2001:db8::5/64"))
+        rc, _ = self._run(self._args(ip="2001:db8::5/64", interface="eth0"))
         self.assertEqual(rc, 1)
 
     def test_bad_pubkey_rejected(self):
-        rc, _ = self._run(self._args(pubkey="not-a-key"))
+        rc, runner = self._run(self._args(pubkey="not-a-key", dhcp=True))
         self.assertEqual(rc, 1)
+        self.assertEqual(runner.writes, [])
 
-    def test_no_luks_without_force_is_dryrun_ok_but_apply_blocked(self):
-        # dry-run proceeds (apply False) even without LUKS, just warns
-        rc, _ = self._run(self._args(ip="10.0.0.50/24", gateway="10.0.0.1"),
-                          read_map={"lsblk": (0, "ext4\n", "")})
+    def test_one_bad_key_among_good_ones_stops_the_install(self):
+        rc, runner = self._run(self._args(pubkey=[ALICE, "ssh-dss AAAA old"], dhcp=True))
+        self.assertEqual(rc, 1)
+        self.assertEqual(runner.writes, [])
+
+    def test_network_choice_is_required(self):
+        rc, runner = self._run(self._args())
+        self.assertEqual(rc, 1)
+        self.assertEqual(runner.writes, [])
+
+    def test_nonsense_network_values_are_rejected_before_any_write(self):
+        for kw in (dict(ip="10.0.0.5/24", gateway="not-an-ip", interface="eth0"),
+                   dict(dhcp=True, interface="eth0 rd.break"),
+                   dict(ip="10.0.0.5/24", gateway="10.0.0.1"),
+                   dict(dhcp=True, gateway="10.0.0.1")):
+            rc, runner = self._run(self._args(**kw))
+            self.assertEqual(rc, 1, kw)
+            self.assertEqual(runner.writes, [], kw)
+
+    def test_all_keys_are_installed(self):
+        rc, runner = self._run(self._args(pubkey=[ALICE, BOB], dhcp=True))
         self.assertEqual(rc, 0)
+        content = runner.write_map()["/etc/dracut-sshd/authorized_keys"]
+        self.assertEqual(content.splitlines(), [ALICE, BOB])
+
+    def test_dry_run_proceeds_without_luks(self):
+        rc, _ = self._run(self._args(dhcp=True), read_map={"lsblk": (0, "ext4\n", "")})
+        self.assertEqual(rc, 0)
+
+    def test_apply_without_luks_needs_force(self):
+        def run(force):
+            rep = make_reporter()
+            runner = RecordingRunner(rep, {"lsblk": (0, "ext4\n", "")})
+            runner.apply = True  # the recording methods still execute nothing
+            b = luks.RhelBackend(os_info("almalinux", "rhel"), runner, rep)
+            b._sshd_module = lambda: "sshd"
+            b._network_module = lambda: "network-manager"
+            with mock.patch.object(luks, "is_root", return_value=True), \
+                    mock.patch.object(luks.os.path, "exists", return_value=False), \
+                    mock.patch.object(luks, "read_state", return_value=("missing", None)):
+                return luks.run_install(b, runner, rep, b.os,
+                                        self._args(dhcp=True, force=force)), runner
+        rc, runner = run(force=False)
+        self.assertEqual(rc, 1)
+        self.assertEqual(runner.writes, [])
+        rc, runner = run(force=True)
+        self.assertEqual(rc, 0)
+        self.assertTrue(runner.writes)
+
+    def test_no_network_still_writes_the_ssh_settings(self):
+        rep = make_reporter()
+        runner = RecordingRunner(rep, {"lsblk": (0, "crypto_LUKS\n", "")})
+        b = luks.DebianBackend(os_info("debian"), runner, rep)
+        b._conf_dir = lambda: b.NEW_DIR
+        args = self._args(no_network=True, port=2200)
+        with mock.patch.object(luks.os.path, "exists", return_value=False):
+            rc = luks.run_install(b, runner, rep, b.os, args)
+        self.assertEqual(rc, 0)
+        wmap = runner.write_map()
+        self.assertIn("-p 2200", wmap["/etc/dropbear/initramfs/dropbear.conf"])
+        self.assertNotIn(b.GRUB_DROPIN, wmap)
+
+    def test_replaced_keys_are_named(self):
+        tmp = tempfile.mkdtemp(prefix="luks-ssh-unlock-test-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        path = os.path.join(tmp, "authorized_keys")
+        with open(path, "w") as fh:
+            fh.write(ALICE + "\n" + BOB + "\n")
+        rep = make_reporter()
+        luks._report_replaced_keys(rep, path, [ALICE, CAROL])
+        text = rep.stream.getvalue()
+        self.assertIn("bob@laptop", text)
+        self.assertNotIn("alice@laptop", text)
+        rep = make_reporter()
+        luks._report_replaced_keys(rep, path, [BOB, ALICE])
+        self.assertEqual(rep.stream.getvalue(), "")
+
+
+class ParserTests(unittest.TestCase):
+    def _parse(self, *argv):
+        with mock.patch.object(sys, "stderr", io.StringIO()):
+            return luks.build_parser().parse_args(list(argv))
+
+    def test_keys_are_repeatable(self):
+        args = self._parse("install", "--pubkey", ALICE, "--pubkey", BOB,
+                           "--authorized-keys", "a.pub", "--dhcp")
+        self.assertEqual(args.pubkey, [ALICE, BOB])
+        self.assertEqual(args.authorized_keys, ["a.pub"])
+
+    def test_network_choice_is_required_and_exclusive(self):
+        for argv in (["install", "--pubkey", ALICE],
+                     ["install", "--pubkey", ALICE, "--dhcp", "--no-network"],
+                     ["install", "--pubkey", ALICE, "--dhcp", "--ip", "10.0.0.5/24"]):
+            with self.assertRaises(SystemExit, msg=argv):
+                self._parse(*argv)
+        self.assertTrue(self._parse("install", "--pubkey", ALICE, "--no-network").no_network)
+
+    def test_port_is_validated(self):
+        for bad in ("0", "70000", "-5", "ssh"):
+            with self.assertRaises(SystemExit, msg=bad):
+                self._parse("install", "--pubkey", ALICE, "--dhcp", "--port", bad)
+        self.assertEqual(
+            self._parse("install", "--pubkey", ALICE, "--dhcp", "--port", "22").port, 22)
 
 
 class RunnerFileOpsTests(unittest.TestCase):

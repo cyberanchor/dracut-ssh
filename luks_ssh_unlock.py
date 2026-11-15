@@ -43,6 +43,8 @@ Requires Python 3.6+ (standard library only).
 """
 
 import argparse
+import base64
+import binascii
 import datetime
 import glob
 import ipaddress
@@ -440,25 +442,219 @@ def build_ip_cmdline(iface_addr, gateway, interface, dhcp):
     return "ip=" + ":".join(fields)
 
 
-_PUBKEY_TYPES = (
-    "ssh-ed25519", "ssh-rsa", "ssh-dss",
+_IFACE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.@-]{0,14}$")
+_SAFE_IP_PARAM = re.compile(r"^ip=[A-Za-z0-9.:_@-]+$")
+
+
+def port_arg(text):
+    """argparse type: a TCP port number."""
+    try:
+        port = int(text, 10)
+    except ValueError:
+        raise argparse.ArgumentTypeError("%r is not a port number" % text)
+    if not 1 <= port <= 65535:
+        raise argparse.ArgumentTypeError("port must be between 1 and 65535")
+    return port
+
+
+def build_network_plan(ip=None, gateway=None, interface=None, dhcp=False):
+    """Validate the network options and return (ip_param, warnings).
+
+    ip_param is the kernel `ip=` parameter, or None when no option was given
+    (the caller then leaves boot networking alone). Raises ValueError, with a
+    message meant for the user, for any value that is wrong. This is also
+    what keeps the result safe to write into files that a shell sources as
+    root (dracut.conf.d, grub.d): nothing but address characters gets
+    through. A typo caught here would otherwise only show after a reboot, as
+    a machine that cannot be reached."""
+    warnings = []
+    if interface is not None and not _IFACE_RE.match(interface):
+        raise ValueError("--interface %r is not a usable interface name (letters, "
+                         "digits and . _ @ - only, at most 15 characters)" % interface)
+    if dhcp:
+        if ip:
+            raise ValueError("--ip and --dhcp are mutually exclusive")
+        if gateway:
+            raise ValueError("--gateway belongs to a static --ip, not to --dhcp")
+        param = build_ip_cmdline(None, None, interface, True)
+    elif ip:
+        text = str(ip)
+        if "/" not in text:
+            raise ValueError("--ip needs a prefix length, e.g. 10.0.0.5/24 "
+                             "(pass /32 explicitly for a point-to-point host route)")
+        try:
+            addr = ipaddress.ip_interface(text)
+        except ValueError as exc:
+            raise ValueError("invalid --ip %r: %s (use address/prefix, e.g. "
+                             "10.0.0.5/24)" % (ip, exc))
+        if addr.version != 4:
+            raise ValueError("only IPv4 static addresses are supported in this "
+                             "version (IPv6 needs a different ip= syntax); use "
+                             "--dhcp otherwise")
+        if not interface:
+            raise ValueError("--ip needs --interface: without it the address goes "
+                             "to whichever network card comes up first")
+        net = addr.network
+        if net.prefixlen < 31:
+            if addr.ip == net.network_address:
+                raise ValueError("--ip %s is the network address of %s, not a "
+                                 "host address" % (addr.ip, net))
+            if addr.ip == net.broadcast_address:
+                raise ValueError("--ip %s is the broadcast address of %s, not a "
+                                 "host address" % (addr.ip, net))
+        gw = None
+        if gateway:
+            try:
+                gw = ipaddress.IPv4Address(str(gateway))
+            except ValueError:
+                raise ValueError("--gateway %r is not an IPv4 address" % gateway)
+            if gw == addr.ip:
+                raise ValueError("--gateway must differ from the --ip address")
+            if gw not in net and net.prefixlen != 32:
+                warnings.append("gateway %s is outside %s; it has to be reachable "
+                                "on the link" % (gw, net))
+        elif net.prefixlen == 32:
+            warnings.append("host route (/32) without --gateway may be unreachable")
+        param = build_ip_cmdline(addr, str(gw) if gw else None, interface, False)
+    else:
+        if gateway or interface:
+            raise ValueError("--gateway and --interface need --ip or --dhcp")
+        return None, warnings
+    if not _SAFE_IP_PARAM.match(param):
+        raise ValueError("refusing to write the network parameter %r" % param)
+    return param, warnings
+
+
+# Key types that both OpenSSH and Dropbear accept for public-key login.
+KEY_TYPES = (
+    "ssh-ed25519", "ssh-rsa",
     "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521",
     "sk-ssh-ed25519@openssh.com", "sk-ecdsa-sha2-nistp256@openssh.com",
 )
+REJECTED_KEY_TYPES = {
+    "ssh-dss": "DSA keys are no longer accepted by OpenSSH or Dropbear",
+}
 
 
-def validate_pubkey(text):
-    """Return a cleaned single-line public key, or None if it is not one."""
-    for raw in text.strip().splitlines():
+def _split_key_options(line):
+    """Split an authorized_keys line into (options, rest). `options` is ""
+    when the line starts with the key type; otherwise it is the leading
+    option list, which may contain quoted spaces (command="...")."""
+    fields = line.split(None, 1)
+    if not fields:
+        return "", ""
+    if fields[0] in KEY_TYPES or fields[0] in REJECTED_KEY_TYPES:
+        return "", line
+    in_quotes = False
+    i = 0
+    while i < len(line):
+        ch = line[i]
+        if ch == "\\" and in_quotes and i + 1 < len(line):
+            i += 2
+            continue
+        if ch == '"':
+            in_quotes = not in_quotes
+        elif ch in " \t" and not in_quotes:
+            break
+        i += 1
+    return line[:i], line[i:].strip()
+
+
+def _blob_matches_type(blob, ktype):
+    """True when `blob` is base64 and encodes a key of type `ktype`."""
+    try:
+        data = base64.b64decode(blob.encode("ascii"), validate=True)
+    except (binascii.Error, ValueError):
+        return False
+    if len(data) < 4:
+        return False
+    length = int.from_bytes(data[:4], "big")
+    return data[4:4 + length] == ktype.encode("ascii")
+
+
+def key_ident(line):
+    """(type, base64 blob) of one authorized_keys line, or None. Two lines
+    with the same ident are the same key, whatever their options or comment."""
+    _, rest = _split_key_options(line.strip())
+    parts = rest.split()
+    if len(parts) < 2 or parts[0] not in KEY_TYPES:
+        return None
+    return parts[0], parts[1]
+
+
+def key_label(line):
+    """The comment of a key line, or its type when it has none."""
+    _, rest = _split_key_options(line.strip())
+    parts = rest.split(None, 2)
+    if len(parts) > 2:
+        return parts[2]
+    return parts[0] if parts else "?"
+
+
+def key_forbids_pty(line):
+    """True when the key's options would deny a terminal, which the unlock
+    prompt needs."""
+    options, _ = _split_key_options(line.strip())
+    names = set(re.findall(r'(?:^|,)([A-Za-z0-9-]+)(?==|,|$)', options))
+    if "no-pty" in names:
+        return True
+    return "restrict" in names and "pty" not in names
+
+
+def parse_pubkeys(text):
+    """Parse authorized_keys-style text. Returns (keys, errors): the valid key
+    lines in order with duplicates removed, and one message per rejected
+    line. Blank lines and # comments are skipped; a UTF-8 byte order mark is
+    ignored. Lines may carry options (command="...", no-port-forwarding)."""
+    keys, errors, seen = [], [], set()
+    for number, raw in enumerate(text.lstrip("﻿").splitlines(), 1):
         line = raw.strip()
         if not line or line.startswith("#"):
             continue
-        parts = line.split()
-        if len(parts) >= 2 and parts[0] in _PUBKEY_TYPES:
-            # base64 blob sanity check
-            if re.match(r"^[A-Za-z0-9+/]+=*$", parts[1]):
-                return line
-    return None
+        _, rest = _split_key_options(line)
+        parts = rest.split()
+        ktype = parts[0] if parts else ""
+        if ktype in REJECTED_KEY_TYPES:
+            errors.append("line %d: %s (%s)" % (number, REJECTED_KEY_TYPES[ktype], ktype))
+            continue
+        if len(parts) < 2 or ktype not in KEY_TYPES:
+            errors.append("line %d: not an SSH public key" % number)
+            continue
+        if not _blob_matches_type(parts[1], ktype):
+            errors.append("line %d: the key data is damaged or is not a %s key"
+                          % (number, ktype))
+            continue
+        ident = (ktype, parts[1])
+        if ident in seen:
+            continue
+        seen.add(ident)
+        keys.append(line)
+    return keys, errors
+
+
+def collect_keys(strings, files):
+    """Gather keys from --pubkey strings and --authorized-keys files.
+    Returns (keys, errors); every invalid line is an error, so that no key is
+    ever dropped silently."""
+    keys, errors, seen = [], [], set()
+    sources = [("--pubkey", s) for s in strings]
+    for path in files:
+        state, text = read_state(path)
+        if state != "ok":
+            errors.append("%s: cannot read the file (%s)" % (path, state))
+            continue
+        sources.append((path, text))
+    for origin, text in sources:
+        found, bad = parse_pubkeys(text)
+        errors.extend("%s: %s" % (origin, msg) for msg in bad)
+        if not found and not bad:
+            errors.append("%s: no SSH public key found" % origin)
+        for line in found:
+            ident = key_ident(line)
+            if ident not in seen:
+                seen.add(ident)
+                keys.append(line)
+    return keys, errors
 
 
 def file_mode(path):
@@ -517,7 +713,8 @@ class Backend(object):
     def authorized_keys_path(self):
         raise NotImplementedError
 
-    def write_authorized_keys(self, pubkey):
+    def write_authorized_keys(self, keys):
+        """Write the dedicated key file so that it holds exactly `keys`."""
         raise NotImplementedError
 
     def ensure_host_key(self):
@@ -587,10 +784,10 @@ class RhelBackend(Backend):
     def authorized_keys_path(self):
         return self.AUTH_KEYS
 
-    def write_authorized_keys(self, pubkey):
+    def write_authorized_keys(self, keys):
         self.runner.ensure_dir("/etc/dracut-sshd", mode=0o755)
-        return self.runner.write_file(self.AUTH_KEYS, pubkey, mode=0o600,
-                                      desc="dedicated unlock key")
+        return self.runner.write_file(self.AUTH_KEYS, "\n".join(keys), mode=0o600,
+                                      desc="dedicated unlock keys")
 
     def ensure_host_key(self):
         if os.path.exists(self.HOST_KEY):
@@ -738,12 +935,12 @@ class DebianBackend(Backend):
     def authorized_keys_path(self):
         return os.path.join(self._conf_dir(), "authorized_keys")
 
-    def write_authorized_keys(self, pubkey):
+    def write_authorized_keys(self, keys):
         d = self._conf_dir()
         self.runner.ensure_dir(d, mode=0o755)
         return self.runner.write_file(
-            os.path.join(d, "authorized_keys"), pubkey, mode=0o600,
-            desc="dedicated unlock key")
+            os.path.join(d, "authorized_keys"), "\n".join(keys), mode=0o600,
+            desc="dedicated unlock keys")
 
     def ensure_host_key(self):
         # dropbear-initramfs generates and manages its own host keys, separate
@@ -921,11 +1118,15 @@ def run_audit(backend, runner, reporter, os_info, as_json=False):
             "expected a dedicated key at %s" % akpath,
             "run: %s install --pubkey '<ssh-ed25519 ...>'" % PROG)
     else:
-        key = validate_pubkey(ak)
-        if not key:
+        keys, key_errors = parse_pubkeys(ak)
+        if not keys:
             add("authkeys", Severity.HIGH, "Unlock key file has no valid key",
-                "%s does not contain a recognised SSH public key" % akpath)
+                "%s does not contain a usable SSH public key" % akpath)
         else:
+            if key_errors:
+                add("authkeys", Severity.WARN,
+                    "Unlock key file has %d unusable line(s)" % len(key_errors),
+                    "\n".join(key_errors))
             mode = file_mode(akpath)
             if mode is not None and mode & 0o077:
                 add("authkeys", Severity.WARN,
@@ -933,8 +1134,9 @@ def run_audit(backend, runner, reporter, os_info, as_json=False):
                     "%s mode is %s" % (akpath, oct(mode)),
                     "chmod 600 %s" % akpath)
             else:
-                add("authkeys", Severity.OK, "Dedicated unlock key present",
-                    "%s (%s...)" % (akpath, key.split()[0]))
+                add("authkeys", Severity.OK,
+                    "Dedicated unlock keys present (%d)" % len(keys),
+                    "%s: %s" % (akpath, ", ".join(key_label(k) for k in keys)))
             if akpath.endswith("/root/.ssh/authorized_keys"):
                 add("authkeys", Severity.HIGH,
                     "Unlock key is root's main authorized_keys",
@@ -964,7 +1166,7 @@ def run_audit(backend, runner, reporter, os_info, as_json=False):
     else:
         add("network", Severity.WARN, "No boot-time network configuration",
             "the initramfs needs an address to be reachable",
-            "run: %s install --ip <addr/prefix> --gateway <gw> [--interface <if>]"
+            "run: %s install --ip <addr/prefix> --interface <if> [--gateway <gw>]"
             % PROG)
 
     # Initramfs image contents
@@ -1017,6 +1219,29 @@ def run_audit(backend, runner, reporter, os_info, as_json=False):
 # --------------------------------------------------------------------------- #
 # install
 # --------------------------------------------------------------------------- #
+def _as_list(value):
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        return list(value)
+    return [value]
+
+
+def _report_replaced_keys(reporter, path, new_keys):
+    """The key file is managed as a whole: it ends up holding exactly the keys
+    given. Say which existing keys that removes, so it never happens quietly."""
+    state, text = read_state(path)
+    if state != "ok":
+        return
+    existing, _ = parse_pubkeys(text)
+    keep = {key_ident(k) for k in new_keys}
+    dropped = [k for k in existing if key_ident(k) not in keep]
+    if dropped:
+        reporter.warn("%s is replaced as a whole: %d existing key(s) will be "
+                      "removed (%s); pass them again to keep them"
+                      % (path, len(dropped), ", ".join(key_label(k) for k in dropped)))
+
+
 def run_install(backend, runner, reporter, os_info, args):
     reporter.section("Install plan: remote LUKS unlock over SSH")
     reporter.out("  system : %s" % os_info.pretty)
@@ -1028,47 +1253,46 @@ def run_install(backend, runner, reporter, os_info, args):
         reporter.err("--apply needs root privileges. Re-run with sudo.")
         return 1
 
-    # Resolve the public key.
-    pubkey = None
-    if args.pubkey:
-        pubkey = validate_pubkey(args.pubkey)
-    elif args.authorized_keys:
-        text = _read_text(args.authorized_keys)
-        if text is None:
-            reporter.err("cannot read key file: %s" % args.authorized_keys)
-            return 1
-        pubkey = validate_pubkey(text)
-    if not pubkey:
-        reporter.err("a valid SSH public key is required "
-                     "(--pubkey '<ssh-ed25519 ...>' or --authorized-keys FILE)")
+    # Resolve the unlock keys. Every key given is installed; a line that is
+    # not a usable key is an error, never skipped.
+    keys, key_errors = collect_keys(_as_list(getattr(args, "pubkey", None)),
+                                    _as_list(getattr(args, "authorized_keys", None)))
+    for msg in key_errors:
+        reporter.err(msg)
+    if key_errors or not keys:
+        reporter.err("valid SSH public keys are required (--pubkey '<ssh-ed25519 "
+                     "...>' and/or --authorized-keys FILE; both may be repeated)")
         return 1
+    reporter.out("  keys   : %d (%s)" % (len(keys), ", ".join(key_label(k) for k in keys)))
+    for line in keys:
+        if key_forbids_pty(line):
+            reporter.warn("key '%s' forbids a terminal (no-pty/restrict); the unlock "
+                          "prompt needs one" % key_label(line))
 
-    # Resolve networking.
-    ip_param = None
-    if args.dhcp:
-        ip_param = build_ip_cmdline(None, None, args.interface, True)
-    elif args.ip:
-        if "/" not in str(args.ip):
-            reporter.err("--ip needs a prefix length, e.g. 10.0.0.5/24 "
-                         "(pass /32 explicitly for a point-to-point host route)")
-            return 1
-        try:
-            iface_addr = ipaddress.ip_interface(str(args.ip))
-        except ValueError as exc:
-            reporter.err("invalid --ip %r: %s (use address/prefix, e.g. 10.0.0.5/24)"
-                         % (args.ip, exc))
-            return 1
-        if iface_addr.version != 4:
-            reporter.err("only IPv4 static addresses are supported in this version "
-                         "(IPv6 needs a different ip= syntax); use --dhcp otherwise")
-            return 1
-        if iface_addr.network.prefixlen == iface_addr.max_prefixlen and not args.gateway:
-            reporter.warn("host route (/%d) without --gateway may be unreachable"
-                          % iface_addr.max_prefixlen)
-        ip_param = build_ip_cmdline(iface_addr, args.gateway, args.interface, False)
-    else:
-        reporter.warn("no --ip or --dhcp given: skipping network configuration "
-                      "(the initramfs will not be reachable until you add one)")
+    # Resolve networking. One of --ip, --dhcp or --no-network must be chosen:
+    # an initramfs without a network is not reachable, so leaving the network
+    # out has to be a decision, not an omission.
+    ip = getattr(args, "ip", None)
+    dhcp = bool(getattr(args, "dhcp", False))
+    interface = getattr(args, "interface", None)
+    if not ip and not dhcp and not getattr(args, "no_network", False):
+        reporter.err("choose the boot network: --ip ADDR/PREFIX --interface IF "
+                     "[--gateway GW], --dhcp, or --no-network to leave it alone")
+        return 1
+    try:
+        ip_param, net_warnings = build_network_plan(
+            ip, getattr(args, "gateway", None), interface, dhcp)
+    except ValueError as exc:
+        reporter.err(str(exc))
+        return 1
+    for msg in net_warnings:
+        reporter.warn(msg)
+    if interface and not os.path.exists("/sys/class/net/%s" % interface):
+        reporter.warn("interface %s does not exist on the running system; check "
+                      "the name (it is normally the same in the initramfs)" % interface)
+    if ip_param is None:
+        reporter.warn("--no-network: boot networking is left as it is; the "
+                      "initramfs is only reachable if it is configured elsewhere")
 
     # Preflight: LUKS present?
     luks, detail = detect_luks(runner)
@@ -1088,20 +1312,22 @@ def run_install(backend, runner, reporter, os_info, args):
         else:
             reporter.ok("required packages already installed")
 
-        # 2. dedicated unlock key
-        reporter.step("Unlock key")
-        backend.write_authorized_keys(pubkey)
+        # 2. dedicated unlock keys
+        reporter.step("Unlock keys")
+        _report_replaced_keys(reporter, backend.authorized_keys_path(), keys)
+        backend.write_authorized_keys(keys)
 
         # 3. dedicated initramfs host key
         reporter.step("Initramfs host key")
         note = backend.ensure_host_key()
         reporter.ok(note)
 
-        # 4. networking / kernel cmdline
+        # 4. SSH port and boot networking. Always run: the port and the
+        #    initramfs modules are needed even when ip= is managed elsewhere.
+        reporter.step("SSH and network settings")
         if ip_param is not None:
-            reporter.step("Networking")
             reporter.out("  ip parameter: %s" % ip_param)
-            backend.configure_network(ip_param, args.port)
+        backend.configure_network(ip_param, args.port)
 
         # 5. rebuild initramfs
         reporter.step("Rebuild initramfs")
@@ -1196,16 +1422,23 @@ def build_parser():
                         help="configure remote unlock (dry-run by default)")
     pi.add_argument("--apply", action="store_true",
                     help="actually make changes (otherwise dry-run)")
-    pi.add_argument("--pubkey", help="SSH public key string for the unlock key")
-    pi.add_argument("--authorized-keys", metavar="FILE",
-                    help="file containing the SSH public key")
-    pi.add_argument("--port", type=int, default=DEFAULT_PORT,
+    pi.add_argument("--pubkey", action="append", metavar="KEY",
+                    help="SSH public key allowed to unlock (repeatable)")
+    pi.add_argument("--authorized-keys", action="append", metavar="FILE",
+                    help="file with public keys, one per line (repeatable). The "
+                         "unlock key file is replaced as a whole by the keys "
+                         "given here and with --pubkey")
+    pi.add_argument("--port", type=port_arg, default=DEFAULT_PORT,
                     help="SSH port in the initramfs (default %d)" % DEFAULT_PORT)
-    net = pi.add_mutually_exclusive_group()
-    net.add_argument("--ip", help="static address as ADDR/PREFIX, e.g. 10.0.0.5/24")
+    net = pi.add_mutually_exclusive_group(required=True)
+    net.add_argument("--ip", metavar="ADDR/PREFIX",
+                     help="static IPv4 address, e.g. 10.0.0.5/24 (needs --interface)")
     net.add_argument("--dhcp", action="store_true", help="use DHCP in the initramfs")
-    pi.add_argument("--gateway", help="default gateway for the static address")
-    pi.add_argument("--interface", help="network interface name, e.g. eth0")
+    net.add_argument("--no-network", action="store_true",
+                     help="leave boot networking alone (ip= is configured elsewhere)")
+    pi.add_argument("--gateway", metavar="ADDR", help="default gateway for --ip")
+    pi.add_argument("--interface", metavar="IF",
+                    help="network interface, e.g. eth0 (required with --ip)")
     pi.add_argument("--force", action="store_true",
                     help="proceed with --apply even if no LUKS volume is detected")
 
