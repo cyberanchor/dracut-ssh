@@ -1204,7 +1204,7 @@ class VerificationOutcomeTests(unittest.TestCase):
     def test_audit_does_not_check_images_when_nothing_is_installed(self):
         rc, text = self._audit(error=AssertionError("must not be called"),
                                missing=["dracut-sshd"])
-        self.assertIn("Initramfs images not checked", text)
+        self.assertIn("Remote unlock is not installed", text)
         self.assertNotEqual(rc, 2)
 
     def test_audit_says_when_it_cannot_read_the_images(self):
@@ -1213,6 +1213,115 @@ class VerificationOutcomeTests(unittest.TestCase):
         self.assertIn("Initramfs images not inspected", text)
         self.assertIn("run as root", text)
         self.assertNotIn("would fail", text)
+
+
+class AuditTests(unittest.TestCase):
+    """What the audit says about keys, network and port of an installed setup."""
+
+    def _audit(self, backend_class=luks.RhelBackend, os_id="almalinux", files=None,
+               mode=0o600, ip=IP, port=2222, installed=True):
+        rep = make_reporter()
+        runner = RecordingRunner(rep, {"lsblk": (0, "crypto_LUKS\n", "")})
+        b = stub_system(backend_class(os_info(os_id), runner, rep))
+        if backend_class is luks.DebianBackend:
+            b._conf_dir = lambda: b.NEW_DIR
+        b.missing_packages = lambda: [] if installed else b.required_packages()
+        b.verify_images = lambda: [("5.14.0-1.el9", "/boot/initramfs.img", [])]
+        b.uses_dedicated_host_key = lambda: True
+        b.host_public_keys = lambda: [("initramfs host key", HOST, None)]
+        b.configured_cmdline = lambda: ip
+        b.configured_port = lambda: port
+        files = files or {}
+        with mock.patch.object(luks, "read_state",
+                               side_effect=lambda p: files.get(p, ("missing", None))), \
+                mock.patch.object(luks, "file_mode", return_value=mode):
+            rc = luks.run_audit(b, runner, rep, b.os)
+        return rc, rep.stream.getvalue(), b
+
+    R = luks.RhelBackend
+
+    def test_healthy_setup_is_clean(self):
+        rc, text, _ = self._audit(files={self.R.ETC_DEDICATED: ("ok", ALICE + "\n" + BOB + "\n")})
+        self.assertEqual(rc, 0, text)
+        self.assertIn("Dedicated unlock keys present (2)", text)
+        self.assertIn("alice@laptop, bob@laptop", text)
+        self.assertIn(HOST_FINGERPRINT, text)
+        self.assertIn("SSH port in the initramfs: 2222", text)
+
+    def test_the_file_the_ssh_package_reads_first_is_the_one_reported(self):
+        files = {self.R.ROOT_DEDICATED: ("ok", BOB + "\n"),
+                 self.R.ETC_DEDICATED: ("ok", ALICE + "\n"),
+                 self.R.ROOT_MAIN: ("ok", CAROL + "\n")}
+        _, text, _ = self._audit(files=files)
+        self.assertIn(self.R.ROOT_DEDICATED + ": bob@laptop", text)
+        self.assertNotIn("alice@laptop", text)
+
+    def test_roots_own_authorized_keys_is_flagged(self):
+        rc, text, _ = self._audit(files={self.R.ROOT_MAIN: ("ok", ALICE + "\n")})
+        self.assertEqual(rc, 2)
+        self.assertIn("takes root's own authorized_keys", text)
+        self.assertNotIn("Dedicated unlock keys present", text)
+
+    def test_unreadable_is_unknown_not_missing(self):
+        # without root /root/.ssh cannot be looked into: say so, do not guess
+        rc, text, _ = self._audit(files={self.R.ROOT_DEDICATED: ("denied", None),
+                                         self.R.ETC_DEDICATED: ("ok", ALICE + "\n")})
+        self.assertIn("Unlock keys not inspected", text)
+        self.assertNotIn("No unlock key configured", text)
+        self.assertNotIn("Dedicated unlock keys present", text)
+        self.assertEqual(rc, 0)
+
+    def test_missing_and_broken_key_files(self):
+        rc, text, _ = self._audit()
+        self.assertEqual(rc, 1)
+        self.assertIn("No unlock key configured", text)
+        rc, text, _ = self._audit(files={self.R.ETC_DEDICATED: ("ok", "garbage\n")})
+        self.assertEqual(rc, 2)
+        self.assertIn("no valid key", text)
+
+    def test_key_file_warnings(self):
+        _, text, _ = self._audit(files={self.R.ETC_DEDICATED: ("ok", ALICE + "\nssh-dss AAAA x\n")})
+        self.assertIn("1 unusable line(s)", text)
+        self.assertIn("line 2", text)
+        _, text, _ = self._audit(files={self.R.ETC_DEDICATED: ("ok", "no-pty " + ALICE + "\n")})
+        self.assertIn("cannot be used to unlock", text)
+        rc, text, _ = self._audit(files={self.R.ETC_DEDICATED: ("ok", ALICE + "\n")}, mode=0o644)
+        self.assertEqual(rc, 1)
+        self.assertIn("group/world accessible", text)
+
+    def test_network_is_judged_by_whole_parameters(self):
+        keys = {self.R.ETC_DEDICATED: ("ok", ALICE + "\n")}
+        # "ip=" inside another parameter is not a network configuration
+        cmdline = dict(keys, **{"/proc/cmdline": ("ok", "ro rd.iscsi.ip=10.0.0.9 quiet\n")})
+        rc, text, _ = self._audit(files=cmdline, ip=None)
+        self.assertEqual(rc, 1)
+        self.assertIn("No boot-time network configuration", text)
+        # a real ip= set by other means is reported as such
+        cmdline = dict(keys, **{"/proc/cmdline": ("ok", "ro ip=dhcp rd.neednet=1\n")})
+        rc, text, _ = self._audit(files=cmdline, ip=None)
+        self.assertEqual(rc, 0)
+        self.assertIn("ip=dhcp (not managed by this tool)", text)
+
+    def test_debian_without_ip_uses_dhcp(self):
+        keys = {"/etc/dropbear/initramfs/authorized_keys": ("ok", ALICE + "\n")}
+        rc, text, _ = self._audit(luks.DebianBackend, "debian", files=keys, ip=None, port=None)
+        self.assertEqual(rc, 0, text)
+        self.assertIn("DHCP on every interface", text)
+        self.assertIn("SSH port in the initramfs: 22 (none configured)", text)
+
+    def test_debian_id_pub_files_count_as_keys(self):
+        keys = {"/etc/dropbear/initramfs/id_ed25519.pub": ("ok", ALICE + "\n")}
+        _, text, _ = self._audit(luks.DebianBackend, "debian", files=keys)
+        self.assertIn("id_ed25519.pub: alice@laptop", text)
+
+    def test_nothing_is_guessed_when_not_installed(self):
+        rc, text, _ = self._audit(installed=False,
+                                  files={self.R.ROOT_MAIN: ("ok", ALICE + "\n")})
+        self.assertIn("Remote unlock is not installed", text)
+        for finding in ("takes root's own", "unlock key", "Initramfs uses",
+                        "network configuration", "SSH port", "would fail"):
+            self.assertNotIn(finding, text)
+        self.assertEqual(rc, 1)  # the missing packages, nothing worse
 
 
 class InstallOrderAndRollbackTests(unittest.TestCase):

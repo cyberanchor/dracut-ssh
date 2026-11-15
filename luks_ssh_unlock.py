@@ -862,6 +862,14 @@ class Backend(object):
         """Write the dedicated key file so that it holds exactly `keys`."""
         raise NotImplementedError
 
+    def key_sources(self):
+        """[(path, kind)] in the order the initramfs SSH package looks for
+        keys; kind is "dedicated" or "root-main" (root's own authorized_keys)."""
+        raise NotImplementedError
+
+    # What the initramfs does about the network when no ip= is given.
+    DEFAULT_BOOT_NETWORK = "none"
+
     def ensure_host_key(self):
         """Ensure a dedicated initramfs host key exists. Returns a note str."""
         raise NotImplementedError
@@ -1098,6 +1106,10 @@ class RhelBackend(Backend):
             self.runner.ensure_dir(os.path.dirname(path), mode=0o755)
         return self.runner.write_file(path, "\n".join(keys), mode=0o600,
                                       desc="dedicated unlock keys", rollback=False)
+
+    def key_sources(self):
+        return [(self.ROOT_DEDICATED, "dedicated"), (self.ETC_DEDICATED, "dedicated"),
+                (self.ROOT_MAIN, "root-main")]
 
     def dedicated_host_keys(self):
         """The dedicated private host keys that exist (any key type)."""
@@ -1504,6 +1516,15 @@ class DebianBackend(Backend):
             os.path.join(d, "authorized_keys"), "\n".join(keys), mode=0o600,
             desc="dedicated unlock keys", rollback=False)
 
+    DEFAULT_BOOT_NETWORK = "dhcp"  # initramfs-tools without ip=
+
+    def key_sources(self):
+        # the hook takes authorized_keys or, without it, joins the id_*.pub files
+        d = self._conf_dir()
+        return [(os.path.join(d, name), "dedicated")
+                for name in ("authorized_keys", "id_dsa.pub", "id_rsa.pub",
+                             "id_ecdsa.pub", "id_ed25519.pub")]
+
     def ensure_host_key(self):
         # dropbear-initramfs generates and manages its own host keys, separate
         # from the system's. Nothing to do; they never touch the system keys.
@@ -1739,6 +1760,135 @@ def is_root():
 # --------------------------------------------------------------------------- #
 # audit
 # --------------------------------------------------------------------------- #
+def _audit_keys(backend, add):
+    """Which file does the initramfs really take its keys from, and what is
+    in it? The files are tried in the order the SSH package reads them. A
+    file that cannot be read (no root) is reported as unknown, never as
+    absent: the answer to "who can unlock this machine" must not be a guess."""
+    sources = backend.key_sources()
+    used = None
+    for path, kind in sources:
+        state, text = read_state(path)
+        if state == "denied":
+            add("authkeys", Severity.INFO, "Unlock keys not inspected",
+                "%s cannot be read without root" % path, "re-run as root")
+            return
+        if state == "ok":
+            used = (path, kind, text)
+            break
+    if used is None:
+        add("authkeys", Severity.WARN, "No unlock key configured",
+            "none of these exists: %s" % ", ".join(p for p, _k in sources),
+            "run: %s install --pubkey '<ssh-ed25519 ...>' ..." % PROG)
+        return
+    path, kind, text = used
+    if kind == "root-main":
+        add("authkeys", Severity.HIGH,
+            "The initramfs takes root's own authorized_keys",
+            "%s is used because there is no dedicated unlock key file: everyone who "
+            "may log in as root on the running system can also unlock it, and a key "
+            "meant only for unlocking would grant root on the running system" % path,
+            "run: %s install --pubkey '<ssh-ed25519 ...>' ... (writes a dedicated "
+            "key file)" % PROG)
+        return
+    keys, key_errors = parse_pubkeys(text)
+    if not keys:
+        add("authkeys", Severity.HIGH, "Unlock key file has no valid key",
+            "%s does not contain a usable SSH public key" % path)
+        return
+    if key_errors:
+        add("authkeys", Severity.WARN,
+            "Unlock key file has %d unusable line(s)" % len(key_errors),
+            "\n".join("%s: %s" % (path, msg) for msg in key_errors))
+    blocked = [key_label(k) for k in keys if key_forbids_pty(k)]
+    if blocked:
+        add("authkeys", Severity.WARN, "Some keys cannot be used to unlock",
+            "their options forbid a terminal, which the unlock prompt needs: %s"
+            % ", ".join(blocked))
+    mode = file_mode(path)
+    if mode is not None and mode & 0o077:
+        add("authkeys", Severity.WARN, "Unlock key file is group/world accessible",
+            "%s mode is %s" % (path, oct(mode)), "chmod 600 %s" % path)
+    else:
+        add("authkeys", Severity.OK, "Dedicated unlock keys present (%d)" % len(keys),
+            "%s: %s" % (path, ", ".join(key_label(k) for k in keys)))
+
+
+def _audit_host_key(backend, add):
+    if backend.uses_dedicated_host_key():
+        add("hostkey", Severity.OK, "Initramfs uses a dedicated host key",
+            "the system's private host keys are not placed in /boot")
+    else:
+        add("hostkey", Severity.WARN, "Initramfs uses the system's SSH host keys",
+            "their private halves are copied into the initramfs under /boot, "
+            "which is not encrypted",
+            "run: %s install ... (generates a dedicated key)" % PROG)
+    for _label, line, note in backend.host_public_keys():
+        fingerprint = sha256_fingerprint(line) if line else None
+        if fingerprint:
+            add("fingerprint", Severity.INFO, "Host key the initramfs presents",
+                "%s (%s)" % (fingerprint, key_ident(line)[0]),
+                "pin it on the client; never connect with StrictHostKeyChecking=no")
+        else:
+            add("fingerprint", Severity.INFO, "Host key the initramfs presents",
+                note or "unreadable")
+
+
+def _audit_network(backend, add):
+    configured = backend.configured_cmdline()
+    # whole parameters only: "ip=" as a substring also matches rd.iscsi.ip=...
+    live = [t for t in (_read_text("/proc/cmdline") or "").split() if t.startswith("ip=")]
+    if configured:
+        add("network", Severity.OK, "Boot networking configured", configured)
+    elif live:
+        add("network", Severity.INFO, "ip= is set on the kernel command line",
+            "%s (not managed by this tool)" % " ".join(live))
+    elif backend.DEFAULT_BOOT_NETWORK == "dhcp":
+        add("network", Severity.INFO, "No ip= configured",
+            "the initramfs will try DHCP on every interface")
+    else:
+        add("network", Severity.WARN, "No boot-time network configuration",
+            "nothing brings the network up in the initramfs, so it cannot be reached",
+            "run: %s install --ip <addr/prefix> --interface <if> [--gateway <gw>] "
+            "(or --dhcp)" % PROG)
+    port = backend.configured_port()
+    if port is None:
+        add("port", Severity.INFO, "SSH port in the initramfs: 22 (none configured)",
+            "the system's own sshd usually answers on 22 with another host key")
+    else:
+        add("port", Severity.INFO, "SSH port in the initramfs: %d" % port)
+
+
+def _audit_images(backend, add):
+    """Every bootable kernel is checked, not only the running one: the boot
+    loader may start another (a newer kernel after an update). Each image is
+    compared with the configuration by content, so one built before the last
+    change is caught too."""
+    try:
+        results = backend.verify_images()
+    except OpError as exc:
+        add("initramfs", Severity.INFO, "Initramfs images not inspected", str(exc))
+        return
+    default = backend.default_kernel()
+
+    def named(kver):
+        return kver + (" (boots by default)" if kver == default else "")
+    good = [named(kver) for kver, _image, problems in results if not problems]
+    if good:
+        add("initramfs", Severity.OK,
+            "Initramfs holds a complete unlock setup (%d image(s))" % len(good),
+            "\n".join(good))
+    for kver, image, problems in results:
+        if problems:
+            add("initramfs", Severity.HIGH,
+                "A remote unlock would fail with kernel %s" % named(kver),
+                "\n".join([image] + problems),
+                "run: %s install ... (it rebuilds and checks every image)" % PROG)
+    if not results:
+        add("initramfs", Severity.WARN, "No initramfs image found",
+            "nothing to check under /boot")
+
+
 def run_audit(backend, runner, reporter, os_info, as_json=False):
     findings = []
 
@@ -1780,103 +1930,17 @@ def run_audit(backend, runner, reporter, os_info, as_json=False):
         add("packages", Severity.WARN, "Missing packages: %s" % ", ".join(missing),
             "required: %s" % ", ".join(backend.required_packages()), advice)
 
-    # Authorized keys
-    akpath = backend.authorized_keys_path()
-    ak = _read_text(akpath)
-    if ak is None:
-        add("authkeys", Severity.WARN, "No unlock key configured",
-            "expected a dedicated key at %s" % akpath,
-            "run: %s install --pubkey '<ssh-ed25519 ...>'" % PROG)
-    else:
-        keys, key_errors = parse_pubkeys(ak)
-        if not keys:
-            add("authkeys", Severity.HIGH, "Unlock key file has no valid key",
-                "%s does not contain a usable SSH public key" % akpath)
-        else:
-            if key_errors:
-                add("authkeys", Severity.WARN,
-                    "Unlock key file has %d unusable line(s)" % len(key_errors),
-                    "\n".join(key_errors))
-            mode = file_mode(akpath)
-            if mode is not None and mode & 0o077:
-                add("authkeys", Severity.WARN,
-                    "Unlock key file is group/world accessible",
-                    "%s mode is %s" % (akpath, oct(mode)),
-                    "chmod 600 %s" % akpath)
-            else:
-                add("authkeys", Severity.OK,
-                    "Dedicated unlock keys present (%d)" % len(keys),
-                    "%s: %s" % (akpath, ", ".join(key_label(k) for k in keys)))
-            if akpath.endswith("/root/.ssh/authorized_keys"):
-                add("authkeys", Severity.HIGH,
-                    "Unlock key is root's main authorized_keys",
-                    "this also grants root SSH to the running system")
-
-    # Host key isolation
-    if backend.uses_dedicated_host_key():
-        add("hostkey", Severity.OK, "Initramfs uses a dedicated host key",
-            "system private host keys are not placed in /boot")
-    else:
-        add("hostkey", Severity.WARN,
-            "Initramfs would reuse the system SSH host key",
-            "the system's private host key would sit in the unencrypted /boot",
-            "generate a dedicated key: %s install (does this automatically)" % PROG)
-    for _label, line, note in backend.host_public_keys():
-        fingerprint = sha256_fingerprint(line) if line else None
-        if fingerprint:
-            add("fingerprint", Severity.INFO, "Host key the initramfs presents",
-                "%s (%s)" % (fingerprint, key_ident(line)[0]),
-                "pin it on the client; never connect with StrictHostKeyChecking=no")
-        else:
-            add("fingerprint", Severity.INFO, "Host key the initramfs presents",
-                note or "unreadable")
-
-    # Kernel cmdline / networking
-    cfg_ip = backend.configured_cmdline()
-    live = _read_text("/proc/cmdline") or ""
-    if cfg_ip:
-        add("network", Severity.OK, "Boot networking configured", cfg_ip)
-    elif "ip=" in live:
-        add("network", Severity.INFO, "ip= present on the live cmdline",
-            "but no managed config found; install would add one")
-    else:
-        add("network", Severity.WARN, "No boot-time network configuration",
-            "the initramfs needs an address to be reachable",
-            "run: %s install --ip <addr/prefix> --interface <if> [--gateway <gw>]"
-            % PROG)
-
-    # Initramfs images. Every bootable kernel is checked, not only the running
-    # one: the boot loader may start another (a newer kernel after an update),
-    # and each image is compared with the configuration by content, so an
-    # image built before the last change is caught too.
+    # Everything below describes an installed setup. Without the packages
+    # there is nothing in the initramfs to describe, and "what would happen
+    # if" is the job of a dry-run install.
     if missing:
-        add("initramfs", Severity.INFO, "Initramfs images not checked",
-            "remote unlock is not installed")
+        add("setup", Severity.INFO, "Remote unlock is not installed",
+            "keys, host key, network settings and images are not checked")
     else:
-        try:
-            results = backend.verify_images()
-        except OpError as exc:
-            results = None
-            add("initramfs", Severity.INFO, "Initramfs images not inspected", str(exc))
-        if results is not None:
-            default = backend.default_kernel()
-
-            def named(kver):
-                return kver + (" (boots by default)" if kver == default else "")
-            good = [named(kver) for kver, _image, problems in results if not problems]
-            if good:
-                add("initramfs", Severity.OK,
-                    "Initramfs holds a complete unlock setup (%d image(s))" % len(good),
-                    "\n".join(good))
-            for kver, image, problems in results:
-                if problems:
-                    add("initramfs", Severity.HIGH,
-                        "A remote unlock would fail with kernel %s" % named(kver),
-                        "\n".join([image] + problems),
-                        "run: %s install ... (it rebuilds and checks every image)" % PROG)
-            if not results:
-                add("initramfs", Severity.WARN, "No initramfs image found",
-                    "nothing to check under /boot")
+        _audit_keys(backend, add)
+        _audit_host_key(backend, add)
+        _audit_network(backend, add)
+        _audit_images(backend, add)
 
     # Output
     if as_json:
