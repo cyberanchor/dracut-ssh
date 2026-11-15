@@ -316,7 +316,9 @@ class RhelBackendTests(unittest.TestCase):
     def _backend(self, read_map=None):
         rep = make_reporter()
         runner = RecordingRunner(rep, read_map)
-        return luks.RhelBackend(os_info("almalinux", "rhel"), runner, rep), runner
+        backend = luks.RhelBackend(os_info("almalinux", "rhel"), runner, rep)
+        backend.blockers = lambda ip_param: []  # this machine is not the target
+        return backend, runner
 
     def test_key_file_is_the_one_dracut_sshd_reads(self):
         b, runner = self._backend()
@@ -447,8 +449,10 @@ class DebianBackendTests(unittest.TestCase):
     def _backend(self, read_map=None):
         rep = make_reporter()
         runner = RecordingRunner(rep, read_map)
-        return luks.DebianBackend(os_info("ubuntu", "debian", "24.04"),
-                                  runner, rep), runner
+        backend = luks.DebianBackend(os_info("ubuntu", "debian", "24.04"), runner, rep)
+        backend.blockers = lambda ip_param: []  # this machine is not the target
+        backend._grub_command = lambda: ["update-grub"]
+        return backend, runner
 
     def test_conf_dir_new_old_fallback(self):
         b, _ = self._backend()
@@ -470,8 +474,7 @@ class DebianBackendTests(unittest.TestCase):
                          {"dropbear-initramfs", "cryptsetup-initramfs"})
 
     def test_configure_network_content(self):
-        b, runner = self._backend({"command -v update-grub":
-                                   (0, "/usr/sbin/update-grub\n", "")})
+        b, runner = self._backend()
         b._conf_dir = lambda: b.NEW_DIR
         b.configure_network("ip=10.0.0.50::10.0.0.1:255.255.255.0::eth0:none", 2222)
         wmap = runner.write_map()
@@ -522,18 +525,30 @@ class DebianBackendTests(unittest.TestCase):
         rhel = luks.RhelBackend(os_info("almalinux", "rhel"), b.runner, b.reporter)
         self.assertIn("rd.neednet=1", rhel.no_network_note())
 
-    def test_configure_network_grub_mkconfig_fallback(self):
-        # update-grub absent -> grub-mkconfig fallback
-        b, runner = self._backend()  # read default 127 -> update-grub not found
-        b._conf_dir = lambda: b.NEW_DIR
-        b.configure_network("ip=dhcp", 2222)
-        self.assertIn("grub-mkconfig -o /boot/grub/grub.cfg", runner.flat_runs())
+    def test_grub_command(self):
+        b, _ = self._backend()
+        find = luks.DebianBackend._grub_command  # the real method
+
+        def world(files, tools):
+            return (mock.patch.object(luks.os.path, "exists", side_effect=lambda p: p in files),
+                    mock.patch.object(luks, "_which", side_effect=lambda n: n in tools))
+        cases = [
+            ({"/etc/default/grub"}, {"update-grub", "grub-mkconfig"}, ["update-grub"]),
+            ({"/etc/default/grub", "/boot/grub/grub.cfg"}, {"grub-mkconfig"},
+             ["grub-mkconfig", "-o", "/boot/grub/grub.cfg"]),
+            ({"/etc/default/grub"}, {"grub-mkconfig"}, None),   # no grub.cfg to refresh
+            (set(), {"update-grub"}, None),                     # systemd-boot, Raspberry Pi
+            ({"/etc/default/grub"}, set(), None),
+        ]
+        for files, tools, expected in cases:
+            exists, which = world(files, tools)
+            with exists, which:
+                self.assertEqual(find(b), expected, (files, tools))
 
     def test_end_to_end_dryrun(self):
         read_map = {
             "dpkg-query": (1, "", ""),          # packages not installed
             "lsblk": (0, "crypto_LUKS\n", ""),
-            "command -v update-grub": (0, "/usr/sbin/update-grub\n", ""),
         }
         b, runner = self._backend(read_map)
         b._conf_dir = lambda: b.NEW_DIR
@@ -572,6 +587,7 @@ class InstallGuardTests(unittest.TestCase):
         rep = make_reporter()
         runner = RecordingRunner(rep, read_map or {"lsblk": (0, "crypto_LUKS\n", "")})
         b = luks.RhelBackend(os_info("almalinux", "rhel"), runner, rep)
+        b.blockers = lambda ip_param: []
         with mock.patch.object(luks.os.path, "exists", return_value=False), \
                 mock.patch.object(luks, "path_state", return_value="missing"):
             return luks.run_install(b, runner, rep, b.os, args), runner
@@ -625,6 +641,7 @@ class InstallGuardTests(unittest.TestCase):
             runner = RecordingRunner(rep, {"lsblk": (0, "ext4\n", "")})
             runner.apply = True  # the recording methods still execute nothing
             b = luks.RhelBackend(os_info("almalinux", "rhel"), runner, rep)
+            b.blockers = lambda ip_param: []
             with mock.patch.object(luks, "is_root", return_value=True), \
                     mock.patch.object(luks.os.path, "exists", return_value=False), \
                     mock.patch.object(luks, "path_state", return_value="missing"), \
@@ -642,6 +659,7 @@ class InstallGuardTests(unittest.TestCase):
         rep = make_reporter()
         runner = RecordingRunner(rep, {"lsblk": (0, "crypto_LUKS\n", "")})
         b = luks.DebianBackend(os_info("debian"), runner, rep)
+        b.blockers = lambda ip_param: []
         b._conf_dir = lambda: b.NEW_DIR
         args = self._args(no_network=True, port=2200)
         with mock.patch.object(luks.os.path, "exists", return_value=False), \
@@ -818,6 +836,161 @@ class OutputStreamTests(unittest.TestCase):
         payload = json.loads(out.getvalue())
         self.assertEqual(payload["tool"], luks.PROG)
         self.assertIn("$ rpm -q", err.getvalue())
+
+
+class PreflightTests(unittest.TestCase):
+    """blockers(): what makes the tool refuse before it changes anything."""
+
+    IMAGES = [("5.14.0-1.el9.x86_64", "/boot/initramfs-5.14.0-1.el9.x86_64.img")]
+
+    def _rhel(self):
+        rep = make_reporter()
+        runner = RecordingRunner(rep)
+        b = luks.RhelBackend(os_info("almalinux", "rhel"), runner, rep)
+        b.images = lambda: list(self.IMAGES)
+        b.initrd_network_handler = lambda: "network-manager"
+        return b, runner
+
+    @staticmethod
+    def _rhel_blockers(b, ip_param=None, files=(), missing_tools=()):
+        def which(name):
+            return None if name in missing_tools else "/usr/bin/" + name
+        with mock.patch.object(luks.os.path, "exists", side_effect=lambda p: p in files), \
+                mock.patch.object(luks, "_which", side_effect=which):
+            return b.blockers(ip_param)
+
+    def _debian(self, installed):
+        rep = make_reporter()
+        runner = RecordingRunner(rep)
+        b = luks.DebianBackend(os_info("ubuntu", "debian", "26.04"), runner, rep)
+        b.package_installed = lambda name: name in installed
+        return b, runner
+
+    def test_healthy_rhel_system_has_no_blockers(self):
+        b, _ = self._rhel()
+        self.assertEqual(self._rhel_blockers(b, "ip=dhcp"), [])
+
+    def test_ostree_systems_are_refused(self):
+        b, _ = self._rhel()
+        out = self._rhel_blockers(b, files={"/run/ostree-booted"})
+        self.assertEqual(len(out), 1)
+        self.assertIn("ostree", out[0])
+
+    def test_missing_tools_and_images_are_reported(self):
+        b, _ = self._rhel()
+        out = self._rhel_blockers(b, missing_tools={"lsinitrd"})
+        self.assertEqual(len(out), 1)
+        self.assertIn("lsinitrd", out[0])
+        b.images = lambda: []
+        self.assertTrue(any("initramfs-<kernel>.img" in m for m in self._rhel_blockers(b)))
+
+    def test_networkd_initrd_cannot_take_ip_from_cmdline_d(self):
+        b, _ = self._rhel()
+        b.initrd_network_handler = lambda: "systemd-networkd"
+        out = self._rhel_blockers(b, "ip=dhcp")
+        self.assertEqual(len(out), 1)
+        self.assertIn("grubby", out[0])
+        self.assertIn("--no-network", out[0])
+        # leaving ip= alone is fine whatever handles the network
+        self.assertEqual(self._rhel_blockers(b, None), [])
+
+    def test_initrd_network_handler_follows_dracut(self):
+        b, _ = self._rhel()
+        handler = luks.RhelBackend.initrd_network_handler  # the real method
+        nm = "/usr/libexec/nm-initrd-generator"
+        networkd = "/usr/lib/systemd/systemd-networkd"
+        cases = [
+            (set(), {nm, networkd}, "network-manager"),
+            (set(), {networkd}, "systemd-networkd"),
+            (set(), set(), "network-legacy"),
+            ({"/usr/lib/systemd/system/wicked.service"}, {nm}, "network-wicked"),
+            ({"/usr/lib/systemd/system/connman.service"}, set(), "connman"),
+        ]
+        for files, executables, expected in cases:
+            with mock.patch.object(luks.os.path, "exists",
+                                   side_effect=lambda p, f=files: p in f), \
+                    mock.patch.object(luks.os, "access",
+                                      side_effect=lambda p, mode, e=executables: p in e):
+                self.assertEqual(handler(b), expected)
+
+    def test_epel_detection(self):
+        b, _ = self._rhel()
+        tmp = tempfile.mkdtemp(prefix="luks-ssh-unlock-test-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+
+        def repo(name, text):
+            path = os.path.join(tmp, name)
+            with open(path, "w") as fh:
+                fh.write(text)
+            return path
+        base = repo("base.repo", "[baseos]\nname=BaseOS\nenabled=1\n")
+        epel_off = repo("epel-off.repo", "[epel]\nname=EPEL\nenabled=0\n")
+        epel_on = repo("epel.repo", "[epel]\nname=EPEL\nenabled=1\n"
+                                    "[epel-debuginfo]\nenabled=0\n")
+        oracle = repo("oracle.repo", "[ol9_developer_EPEL]\nname=OL EPEL\n")
+        with mock.patch.object(luks.glob, "glob", return_value=[base, epel_off]):
+            self.assertFalse(b._epel_enabled())
+            self.assertIn("EPEL", b.package_hint())
+        for enabled in (epel_on, oracle):
+            with mock.patch.object(luks.glob, "glob", return_value=[base, enabled]):
+                self.assertTrue(b._epel_enabled(), enabled)
+                self.assertEqual(b.package_hint(), "")
+        fedora = luks.RhelBackend(os_info("fedora"), b.runner, b.reporter)
+        with mock.patch.object(luks.glob, "glob", return_value=[base]):
+            self.assertEqual(fedora.package_hint(), "")
+
+    def test_failed_package_install_explains_epel(self):
+        b, runner = self._rhel()
+
+        def fail(argv, desc=None, env=None):
+            raise luks.OpError("command failed (rc=1): install dracut-sshd")
+        runner.run = fail
+        with mock.patch.object(luks.glob, "glob", return_value=[]):
+            with self.assertRaises(luks.OpError) as caught:
+                b.install_packages(["dracut-sshd"])
+        self.assertIn("EPEL", str(caught.exception))
+
+    def test_dracut_based_debian_is_refused(self):
+        b, _ = self._debian({"dracut", "dracut-core"})
+        with mock.patch.object(luks, "_which", return_value="/usr/sbin/tool"):
+            out = b.blockers(None)
+        self.assertEqual(len(out), 1)
+        self.assertIn("dracut", out[0])
+        self.assertIn("replace the initramfs generator", out[0])
+
+    def test_non_grub_debian_cannot_get_ip(self):
+        b, _ = self._debian({"initramfs-tools"})
+        b._grub_command = lambda: None
+        with mock.patch.object(luks, "_which", return_value="/usr/sbin/tool"):
+            out = b.blockers("ip=dhcp")
+            self.assertEqual(len(out), 1)
+            self.assertIn("--no-network", out[0])
+            self.assertEqual(b.blockers(None), [])
+            b._grub_command = lambda: ["update-grub"]
+            self.assertEqual(b.blockers("ip=dhcp"), [])
+
+    def test_install_stops_before_any_change(self):
+        b, runner = self._debian({"dracut"})
+        args = argparse.Namespace(
+            apply=False, pubkey=ALICE, authorized_keys=None, port=2222, ip=None,
+            gateway=None, interface=None, dhcp=True, force=False)
+        with mock.patch.object(luks, "_which", return_value="/usr/sbin/tool"):
+            rc = luks.run_install(b, runner, runner.reporter, b.os, args)
+        self.assertEqual(rc, 1)
+        self.assertEqual(runner.writes, [])
+        self.assertEqual(runner.runs, [])
+        self.assertIn("nothing was changed", runner.reporter.stream.getvalue())
+
+    def test_audit_reports_blockers_as_high(self):
+        b, runner = self._debian({"dracut"})
+        with mock.patch.object(luks, "_which", return_value="/usr/sbin/tool"):
+            rc = luks.run_audit(b, runner, runner.reporter, b.os)
+        self.assertEqual(rc, 2)
+        text = runner.reporter.stream.getvalue()
+        self.assertIn("cannot be configured", text)
+        # and it does not send the user to "install", which would be refused
+        self.assertIn("not supported", text)
+        self.assertNotIn("run: luks-ssh-unlock install\n", text)
 
 
 if __name__ == "__main__":

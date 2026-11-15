@@ -371,6 +371,13 @@ def _read_text(path):
     return read_state(path)[1]
 
 
+def _which(name):
+    """Find a command, also in the sbin directories that an unprivileged
+    user's PATH often lacks."""
+    path = os.environ.get("PATH", "/usr/bin:/bin")
+    return shutil.which(name, path=path + os.pathsep + "/usr/local/sbin:/usr/sbin:/sbin")
+
+
 def path_state(path):
     """ "present", "missing" or "denied" (no permission to find out)."""
     try:
@@ -726,6 +733,21 @@ class Backend(object):
         self.runner = runner
         self.reporter = reporter
 
+    # -- can this system be handled at all? (reads) ------------------------- #
+    def blockers(self, ip_param):
+        """Reasons why this system cannot be configured, found before any
+        change is made. `ip_param` is the planned ip= parameter, or None when
+        boot networking is not managed here."""
+        return []
+
+    def images(self):
+        """[(kernel version, image path)] for every bootable initramfs."""
+        raise NotImplementedError
+
+    def package_hint(self):
+        """Extra advice for when the required packages cannot be installed."""
+        return ""
+
     # -- packages (reads) -------------------------------------------------- #
     def required_packages(self):
         raise NotImplementedError
@@ -814,8 +836,87 @@ class RhelBackend(Backend):
 
     def install_packages(self, packages):
         mgr = self._pkg_mgr()
-        return self.runner.run([mgr, "-y", "install"] + packages,
-                               desc="install %s" % ", ".join(packages))
+        try:
+            return self.runner.run([mgr, "-y", "install"] + packages,
+                                   desc="install %s" % ", ".join(packages))
+        except OpError as exc:
+            raise OpError(str(exc) + self.package_hint())
+
+    def _epel_enabled(self):
+        """True when an enabled repository with "epel" in its id is configured."""
+        for path in glob.glob("/etc/yum.repos.d/*.repo"):
+            section, enabled = None, {}
+            for raw in (_read_text(path) or "").splitlines():
+                line = raw.strip()
+                m = re.match(r"^\[(.+)\]$", line)
+                if m:
+                    section = m.group(1).lower()
+                    enabled.setdefault(section, True)
+                    continue
+                m = re.match(r"^enabled\s*=\s*(\S+)", line)
+                if m and section:
+                    enabled[section] = m.group(1).lower() not in ("0", "false", "no")
+            if any(on and "epel" in name for name, on in enabled.items()):
+                return True
+        return False
+
+    def package_hint(self):
+        if self.os.id == "fedora" or self._epel_enabled():
+            return ""
+        return ("\ndracut-sshd is in EPEL, which does not look enabled here. Enable "
+                "it first (AlmaLinux, Rocky, CentOS Stream: dnf install epel-release; "
+                "RHEL and Oracle Linux: https://docs.fedoraproject.org/en-US/epel/) "
+                "and run again.")
+
+    def images(self):
+        out = []
+        for dep in sorted(glob.glob("/lib/modules/*/modules.dep")):
+            kver = os.path.basename(os.path.dirname(dep))
+            image = "/boot/initramfs-%s.img" % kver
+            if os.path.exists(image):
+                out.append((kver, image))
+        return out
+
+    def initrd_network_handler(self):
+        """The network stack that dracut's "network" module selects here; the
+        same tests, in the same order, as modules.d/40network."""
+        def unit(name):
+            return any(os.path.exists(os.path.join(d, name))
+                       for d in ("/usr/lib/systemd/system", "/lib/systemd/system"))
+        if unit("wicked.service"):
+            return "network-wicked"
+        if unit("connman.service"):
+            return "connman"
+        if any(os.access(p, os.X_OK) for p in ("/usr/libexec/nm-initrd-generator",
+                                               "/usr/lib/nm-initrd-generator")):
+            return "network-manager"
+        if any(os.access(p, os.X_OK) for p in ("/usr/lib/systemd/systemd-networkd",
+                                               "/lib/systemd/systemd-networkd")):
+            return "systemd-networkd"
+        return "network-legacy"
+
+    def blockers(self, ip_param):
+        out = []
+        if os.path.exists("/run/ostree-booted"):
+            out.append("this is an image-based (ostree/bootc) system; its initramfs "
+                       "is not built from /etc/dracut.conf.d on the host")
+        for tool in ("dracut", "lsinitrd", "ssh-keygen"):
+            if not _which(tool):
+                out.append("required command not found: %s" % tool)
+        if not self.images():
+            out.append("no /boot/initramfs-<kernel>.img found: unsupported boot "
+                       "layout (for example unified kernel images)")
+        if ip_param is not None:
+            # ip= is delivered through /etc/cmdline.d inside the image. dracut's
+            # NetworkManager and legacy network code read that; systemd's own
+            # network generator only reads the real kernel command line.
+            handler = self.initrd_network_handler()
+            if handler not in ("network-manager", "network-legacy"):
+                out.append("the initramfs network is handled by %s here, which only "
+                           "reads ip= from the real kernel command line. Set it there "
+                           "(grubby --update-kernel=ALL --args='rd.neednet=1 %s') and "
+                           "run install with --no-network" % (handler, ip_param))
+        return out
 
     def authorized_keys_path(self):
         """The dedicated key file that dracut-sshd will really read. It
@@ -1006,10 +1107,55 @@ class DebianBackend(Backend):
         # --no-remove: apt must never resolve this by removing something.
         # dropbear-initramfs depends on initramfs-tools, which conflicts with
         # dracut; without the flag "-y" would swap the initramfs generator.
-        return self.runner.run(
-            ["apt-get", "-y", "--no-remove", "install"] + packages,
-            desc="install %s" % ", ".join(packages),
-            env={"DEBIAN_FRONTEND": "noninteractive"})
+        try:
+            return self.runner.run(
+                ["apt-get", "-y", "--no-remove", "install"] + packages,
+                desc="install %s" % ", ".join(packages),
+                env={"DEBIAN_FRONTEND": "noninteractive"})
+        except OpError as exc:
+            raise OpError(str(exc) + "\nIf apt could not find the packages, run "
+                          "'apt-get update' first. If it refused because packages "
+                          "would be removed, this system does not build its "
+                          "initramfs with initramfs-tools.")
+
+    def images(self):
+        out = []
+        for image in sorted(glob.glob("/boot/initrd.img-*")):
+            kver = os.path.basename(image)[len("initrd.img-"):]
+            # backups (.bak, .dpkg-bak, .old-dkms) have no module directory
+            if os.path.isdir("/lib/modules/%s" % kver):
+                out.append((kver, image))
+        return out
+
+    def _grub_command(self):
+        """The command that regenerates grub.cfg, or None when GRUB is not the
+        boot loader here (systemd-boot with kernelstub, Raspberry Pi firmware)."""
+        if not os.path.exists("/etc/default/grub"):
+            return None
+        if _which("update-grub"):
+            return ["update-grub"]
+        if _which("grub-mkconfig") and os.path.exists("/boot/grub/grub.cfg"):
+            return ["grub-mkconfig", "-o", "/boot/grub/grub.cfg"]
+        return None
+
+    def blockers(self, ip_param):
+        out = []
+        if not self.package_installed("initramfs-tools"):
+            generator = "dracut" if self.package_installed("dracut") else "another tool"
+            out.append("this system builds its initramfs with %s, not initramfs-tools. "
+                       "dropbear-initramfs depends on initramfs-tools, and installing "
+                       "it would replace the initramfs generator" % generator)
+            return out
+        for tool in ("update-initramfs", "lsinitramfs"):
+            if not _which(tool):
+                out.append("required command not found: %s" % tool)
+        if ip_param is not None and not self._grub_command():
+            out.append("GRUB is not the boot loader here (no /etc/default/grub with "
+                       "update-grub), so ip= cannot be added to the kernel command "
+                       "line by this tool. Add '%s' with the boot loader's own tool "
+                       "(kernelstub on Pop!_OS, cmdline.txt on Raspberry Pi OS) and "
+                       "run install with --no-network" % ip_param)
+        return out
 
     def authorized_keys_path(self):
         return os.path.join(self._conf_dir(), "authorized_keys")
@@ -1085,12 +1231,10 @@ class DebianBackend(Backend):
         return True
 
     def _update_grub(self):
-        rc, _, _ = self.runner.read(["sh", "-c", "command -v update-grub"])
-        if rc == 0:
-            return self.runner.run(["update-grub"], desc="regenerate grub.cfg")
-        return self.runner.run(
-            ["grub-mkconfig", "-o", "/boot/grub/grub.cfg"],
-            desc="regenerate grub.cfg")
+        command = self._grub_command()
+        if not command:
+            raise OpError("GRUB is not available to regenerate its configuration")
+        return self.runner.run(command, desc="regenerate grub.cfg")
 
     def configured_cmdline(self):
         text = _read_text(self.GRUB_DROPIN) or ""
@@ -1195,6 +1339,12 @@ def run_audit(backend, runner, reporter, os_info, as_json=False):
             "Some checks (initramfs contents, 0600 key files) need root.",
             "re-run with sudo for a complete audit")
 
+    # Is this a system the tool can configure?
+    blockers = backend.blockers(None)
+    for msg in blockers:
+        add("support", Severity.HIGH, "This system cannot be configured by this tool",
+            msg)
+
     # LUKS
     luks, detail = detect_luks(runner)
     if luks:
@@ -1209,9 +1359,12 @@ def run_audit(backend, runner, reporter, os_info, as_json=False):
         add("packages", Severity.OK, "Required packages installed",
             ", ".join(backend.required_packages()))
     else:
+        if blockers:
+            advice = "installing them here is not supported (see above)"
+        else:
+            advice = "run: %s install%s" % (PROG, backend.package_hint())
         add("packages", Severity.WARN, "Missing packages: %s" % ", ".join(missing),
-            "required: %s" % ", ".join(backend.required_packages()),
-            "run: %s install" % PROG)
+            "required: %s" % ", ".join(backend.required_packages()), advice)
 
     # Authorized keys
     akpath = backend.authorized_keys_path()
@@ -1395,6 +1548,15 @@ def run_install(backend, runner, reporter, os_info, args):
                       "the name (it is normally the same in the initramfs)" % interface)
     if ip_param is None:
         reporter.warn(backend.no_network_note())
+
+    # Can this system be handled at all? Asked before the first change, so a
+    # refusal leaves the machine exactly as it was.
+    blockers = backend.blockers(ip_param)
+    for msg in blockers:
+        reporter.err(msg)
+    if blockers:
+        reporter.err("nothing was changed")
+        return 1
 
     # Preflight: LUKS present?
     luks, detail = detect_luks(runner)
