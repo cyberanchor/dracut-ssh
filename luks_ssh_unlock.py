@@ -1735,7 +1735,9 @@ class DebianBackend(Backend):
         return output
 
     def verify_image_clean(self, image):
-        names = self._list_image(["lsinitramfs", image], image)
+        # -l: the long listing is the format parse_cpio_listing() reads;
+        # without it lsinitramfs prints bare names.
+        names = self._list_image(["lsinitramfs", "-l", image], image)
         left = []
         if any(re.search(r"(^|/)s?bin/dropbear$", n) for n in names):
             left.append("dropbear is still in the image")

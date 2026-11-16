@@ -973,7 +973,13 @@ class ImageRunner(RecordingRunner):
         if argv[0] in ("lsinitrd", "lsinitramfs"):
             if "-f" in argv:
                 return (0, self.files.get(argv[argv.index("-f") + 1], ""), "")
-            return (self.rc, self.listing if self.rc == 0 else "", self.err)
+            if self.rc != 0:
+                return (self.rc, "", self.err)
+            # lsinitramfs prints bare names unless asked for the long listing
+            if argv[0] == "lsinitramfs" and "-l" not in argv:
+                return (0, "".join(line.split()[-1] + "\n"
+                                   for line in self.listing.splitlines()), "")
+            return (0, self.listing, "")
         return super().read(argv)
 
 
