@@ -307,6 +307,18 @@ class Runner(object):
         self.reporter.ok("created %s" % (desc or path))
         return True
 
+    def remove_file(self, path, desc=None):
+        """Delete a file this tool manages. Returns True when there was (or,
+        in a dry run, is) such a file."""
+        if not os.path.lexists(path):
+            return False
+        if not self.apply:
+            self.reporter.dry("remove %s" % path)
+            return True
+        os.unlink(path)
+        self.reporter.ok("removed %s" % (desc or path))
+        return True
+
     def write_file(self, path, content, mode=0o644, desc=None, rollback=True):
         """Write `content` to `path` atomically, with mode `mode`.
 
@@ -966,6 +978,16 @@ class Backend(object):
         and return what rebuild_and_verify() returned."""
         raise NotImplementedError
 
+    def verify_image_clean(self, image):
+        """The opposite check, for uninstall: the problems are the pieces of
+        the SSH setup that are still in the image."""
+        raise NotImplementedError
+
+    def apply_uninstall(self, purge_keys):
+        """Remove the settings and the SSH package, rebuild the images and
+        return [(kernel, image, what is still inside)], or None in a dry run."""
+        raise NotImplementedError
+
     # -- post-install hint ------------------------------------------------- #
     def connect_hint(self, port):
         raise NotImplementedError
@@ -1170,7 +1192,7 @@ class RhelBackend(Backend):
         this file must never be able to break a kernel update."""
         lines = [
             "# Managed by %s %s - remote LUKS unlock over SSH." % (PROG, VERSION),
-            "# Remove this file and rebuild the initramfs to undo.",
+            "# `%s uninstall` removes it again." % PROG,
             "#",
             "# Inert unless the dracut-sshd module is installed, so a leftover",
             "# copy cannot make dracut fail on a missing module.",
@@ -1248,11 +1270,17 @@ class RhelBackend(Backend):
                                 % (self.TMPDIR, _mib(free_tmp), _mib(need_tmp)))
         return problems
 
-    def _swap_in(self, image):
+    def _swap_in(self, image, keep_previous=True):
         """Put the verified new image in place of `image`, keeping the old one.
         The old image is hard-linked (no copy, no extra space) and the new
         one renamed over it, which either happens completely or not at all."""
         new, previous = image + self.IMAGE_NEW, image + self.IMAGE_PREVIOUS
+        if not keep_previous:
+            os.replace(new, image)
+            _remove_quiet(previous)
+            _fsync_dir(os.path.dirname(image))
+            self.reporter.ok("%s replaced" % image)
+            return
         _remove_quiet(previous)
         try:
             os.link(image, previous)
@@ -1268,7 +1296,7 @@ class RhelBackend(Backend):
         self.reporter.ok("%s replaced; the previous image is kept as %s"
                          % (image, previous))
 
-    def rebuild_and_verify(self):
+    def rebuild_and_verify(self, check=None, keep_previous=True):
         """Build every image under another name, check it, then swap it in.
 
         Not `dracut --force --regenerate-all`: dracut copies the new image
@@ -1288,10 +1316,11 @@ class RhelBackend(Backend):
                           "Free some space (old kernels, package caches) or, if you "
                           "know better, pass --skip-space-check" % "; ".join(short))
         if not self.runner.apply:
+            fate = ("the current one is kept as *%s" % self.IMAGE_PREVIOUS
+                    if keep_previous else "the current one is not kept")
             for kver, image in targets:
                 self.reporter.dry("build a new image for kernel %s next to %s, verify "
-                                  "it, then swap it in (the current one is kept as *%s)"
-                                  % (kver, image, self.IMAGE_PREVIOUS))
+                                  "it, then swap it in (%s)" % (kver, image, fate))
             return None
         built = []
         try:
@@ -1301,18 +1330,18 @@ class RhelBackend(Backend):
                 built.append(new)
                 self.runner.run(["dracut", "--force", new, kver],
                                 desc="build a new initramfs for kernel %s" % kver)
-                problems = self.verify_image(new)
+                problems = (check or self.verify_image)(new)
                 if problems:
                     raise OpError("the new image for kernel %s failed the check and "
                                   "was not installed: %s" % (kver, "; ".join(problems)))
                 self.reporter.ok("new image for kernel %s verified" % kver)
             for _kver, image in targets:
-                self._swap_in(image)
+                self._swap_in(image, keep_previous)
         finally:
             for new in built:
                 _remove_quiet(new)  # gone already after a successful swap
         # Kept images of kernels that were removed since would only pile up.
-        keep = {image + self.IMAGE_PREVIOUS for _kver, image in targets}
+        keep = {image + self.IMAGE_PREVIOUS for _kver, image in targets if keep_previous}
         pattern = os.path.join(os.path.dirname(targets[0][1]),
                                "initramfs-*.img" + self.IMAGE_PREVIOUS)
         for path in glob.glob(pattern):
@@ -1339,6 +1368,38 @@ class RhelBackend(Backend):
         self.configure_network(ip_param, port)
         step("Rebuild and verify the initramfs")
         return self.rebuild_and_verify()
+
+    def verify_image_clean(self, image):
+        names = self._list_image(["lsinitrd", image], image)
+        left = []
+        if any(re.search(r"(^|/)s?bin/sshd$", n) for n in names):
+            left.append("sshd is still in the image")
+        if "root/.ssh/authorized_keys" in names:
+            left.append("authorized_keys is still in the image")
+        return left
+
+    def apply_uninstall(self, purge_keys):
+        step = self.reporter.step
+        step("Package")
+        if self.package_installed("dracut-sshd"):
+            self.runner.run([self._pkg_mgr(), "-y", "remove", "dracut-sshd"],
+                            desc="remove dracut-sshd")
+        else:
+            self.reporter.ok("dracut-sshd is not installed")
+        step("Settings")
+        removed = [self.runner.remove_file(path) for path in (self.CONF, self.SYSCONFIG)]
+        if not any(removed):
+            self.reporter.ok("no settings of this tool are present")
+        if purge_keys:
+            step("Keys")
+            doomed = [self.ETC_DEDICATED, self.ROOT_DEDICATED]
+            for key in self.dedicated_host_keys():
+                doomed += [key, key + ".pub"]
+            if not any([self.runner.remove_file(path) for path in doomed]):
+                self.reporter.ok("no dedicated keys are present")
+        step("Rebuild the initramfs without the SSH server")
+        # The replaced images hold the SSH setup, host key included: not kept.
+        return self.rebuild_and_verify(check=self.verify_image_clean, keep_previous=False)
 
     def after_install_notes(self):
         return ["The images that were replaced are kept in /boot as *%s; delete "
@@ -1653,6 +1714,41 @@ class DebianBackend(Backend):
         if warnings:
             raise OpError("update-initramfs reported: %s" % "; ".join(warnings))
         return output
+
+    def verify_image_clean(self, image):
+        names = self._list_image(["lsinitramfs", image], image)
+        left = []
+        if any(re.search(r"(^|/)s?bin/dropbear$", n) for n in names):
+            left.append("dropbear is still in the image")
+        return left
+
+    def apply_uninstall(self, purge_keys):
+        step = self.reporter.step
+        step("Boot network")
+        if self.runner.remove_file(self.GRUB_DROPIN):
+            self._update_grub()
+        else:
+            self.reporter.ok("no ip= drop-in of this tool is present")
+        step("Package")
+        # Only dropbear-initramfs goes. cryptsetup-initramfs stays: it is what
+        # asks for the passphrase at the console.
+        if self.package_installed("dropbear-initramfs"):
+            self.runner.run(["apt-get", "-y", "remove", "dropbear-initramfs"],
+                            desc="remove dropbear-initramfs",
+                            env={"DEBIAN_FRONTEND": "noninteractive"})
+        else:
+            self.reporter.ok("dropbear-initramfs is not installed")
+        if purge_keys:
+            step("Keys")
+            if not self.runner.remove_file(os.path.join(self._conf_dir(), "authorized_keys")):
+                self.reporter.ok("no unlock key file is present")
+        step("Rebuild the initramfs without the SSH server")
+        self.runner.run(["update-initramfs", "-u", "-k", "all"],
+                        desc="rebuild initramfs (update-initramfs)")
+        if not self.runner.apply:
+            return None
+        return [(kver, image, self.verify_image_clean(image))
+                for kver, image in self.images()]
 
     def _unlock_key_bytes(self):
         """The size of what the hook writes as authorized_keys into the image:
@@ -2144,6 +2240,50 @@ def run_install(backend, runner, reporter, os_info, args):
 
 
 # --------------------------------------------------------------------------- #
+# uninstall
+# --------------------------------------------------------------------------- #
+def run_uninstall(backend, runner, reporter, os_info, args):
+    reporter.section("Uninstall plan: remove remote LUKS unlock over SSH")
+    reporter.out("  system : %s" % os_info.pretty)
+    reporter.out("  backend: %s" % backend.pretty)
+    reporter.out("  mode   : %s" % ("APPLY (writing changes)" if runner.apply
+                                    else "dry-run (no changes; pass --apply)"))
+    purge_keys = bool(getattr(args, "purge_keys", False))
+    reporter.out("  keys   : %s" % ("removed (--purge-keys)" if purge_keys
+                                    else "kept (pass --purge-keys to remove them)"))
+    if runner.apply and not is_root():
+        reporter.err("--apply needs root privileges. Re-run with sudo.")
+        return 1
+    backend.skip_space_check = bool(getattr(args, "skip_space_check", False))
+    try:
+        results = backend.apply_uninstall(purge_keys)
+    except (OpError, OSError) as exc:
+        reporter.err(str(exc))
+        reporter.err("the uninstall did not complete; run `%s audit` to see what "
+                     "is left" % PROG)
+        return 1
+    if results is None:
+        reporter.dry("check that no image contains the SSH server any more")
+        reporter.out("")
+        reporter.out("This was a dry run. Re-run with --apply (as root) to make changes.")
+        return 0
+    failed = False
+    for _kver, image, left in results:
+        if left:
+            failed = True
+            reporter.err("%s: %s" % (image, "; ".join(left)))
+        else:
+            reporter.ok("%s no longer contains the SSH setup" % image)
+    if failed:
+        reporter.err("the SSH setup is still in an initramfs image")
+        return 1
+    reporter.out("")
+    reporter.out("Remote unlock is removed. From the next boot the passphrase is "
+                 "asked at the console only.")
+    return 0
+
+
+# --------------------------------------------------------------------------- #
 # show
 # --------------------------------------------------------------------------- #
 def run_show(backend, runner, reporter, os_info):
@@ -2221,6 +2361,15 @@ def build_parser():
     pi.add_argument("--skip-space-check", action="store_true",
                     help="rebuild the initramfs even if free space looks too small")
 
+    pu = sub.add_parser("uninstall", parents=[common],
+                        help="remove the setup again (dry-run by default)")
+    pu.add_argument("--apply", action="store_true",
+                    help="actually make changes (otherwise dry-run)")
+    pu.add_argument("--purge-keys", action="store_true",
+                    help="also delete the unlock keys and the dedicated host key")
+    pu.add_argument("--skip-space-check", action="store_true",
+                    help="rebuild the initramfs even if free space looks too small")
+
     sub.add_parser("show", parents=[common],
                    help="show detection, paths and host-key fingerprints")
     return p
@@ -2250,6 +2399,8 @@ def main(argv=None):
         return run_audit(backend, runner, reporter, os_info, as_json=args.json)
     if args.command == "install":
         return run_install(backend, runner, reporter, os_info, args)
+    if args.command == "uninstall":
+        return run_uninstall(backend, runner, reporter, os_info, args)
     if args.command == "show":
         return run_show(backend, runner, reporter, os_info)
     return 0

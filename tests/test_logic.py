@@ -63,8 +63,10 @@ class RecordingRunner(luks.Runner):
         self.writes = []   # (path, content, mode)
         self.runs = []     # argv list
         self.dirs = []     # path
-        self.events = []   # ("run", command) / ("write", path), in order
+        self.events = []   # ("run", command) / ("write", path) / ("remove", path)
         self.kept = []     # paths written with rollback=False
+        self.removed = []  # paths passed to remove_file
+        self.present = set()  # the files remove_file finds
 
     def read(self, argv):
         self.reporter.cmd(argv)  # echoed like the real Runner does
@@ -89,6 +91,13 @@ class RecordingRunner(luks.Runner):
         if not rollback:
             self.kept.append(path)
         return True
+
+    def remove_file(self, path, desc=None):
+        self.removed.append(path)
+        if path in self.present:
+            self.events.append(("remove", path))
+            return True
+        return False
 
     # convenience
     def flat_runs(self):
@@ -808,6 +817,16 @@ class RunnerFileOpsTests(unittest.TestCase):
         self.runner.ensure_dir(d, mode=0o755)
         self.assertEqual(self._mode(d), 0o700)
 
+    def test_remove_file(self):
+        p = os.path.join(self.tmp, "60-luks-ssh-unlock.conf")
+        self.assertFalse(self.runner.remove_file(p))       # nothing there
+        self.runner.write_file(p, "a=1")
+        dry = luks.Runner(make_reporter(), apply=False)
+        self.assertTrue(dry.remove_file(p))                # reported, not done
+        self.assertTrue(os.path.exists(p))
+        self.assertTrue(self.runner.remove_file(p))
+        self.assertFalse(os.path.exists(p))
+
     def test_dry_run_reports_change_without_writing(self):
         dry = luks.Runner(make_reporter(), apply=False)
         p = os.path.join(self.tmp, "conf")
@@ -1458,6 +1477,119 @@ class InstallOrderAndRollbackTests(unittest.TestCase):
             self._failing_install(KeyboardInterrupt())
 
 
+class UninstallTests(unittest.TestCase):
+    R = luks.RhelBackend
+    D = luks.DebianBackend
+
+    def _rhel(self, installed=True, present=()):
+        rep = make_reporter()
+        runner = RecordingRunner(rep, {"rpm -q": (0 if installed else 1, "", "")})
+        runner.present = set(present)
+        b = stub_system(luks.RhelBackend(os_info("almalinux", "rhel"), runner, rep))
+        b.dedicated_host_keys = lambda: ["/etc/ssh/dracut_ssh_host_ed25519_key"]
+        return b, runner
+
+    def _debian(self, installed=True, present=()):
+        rep = make_reporter()
+        status = (0, "install ok installed", "") if installed else (1, "", "")
+        runner = RecordingRunner(rep, {"dpkg-query": status})
+        runner.present = set(present)
+        b = stub_system(luks.DebianBackend(os_info("debian"), runner, rep))
+        b._conf_dir = lambda: b.NEW_DIR
+        return b, runner
+
+    def test_rhel_removes_the_package_and_the_settings(self):
+        b, runner = self._rhel(present={self.R.CONF, self.R.SYSCONFIG, self.R.ETC_DEDICATED})
+        self.assertIsNone(b.apply_uninstall(purge_keys=False))  # the runner is a dry one
+        self.assertEqual(runner.events, [("run", "dnf"), ("remove", self.R.CONF),
+                                         ("remove", self.R.SYSCONFIG)])
+        self.assertEqual(runner.flat_runs(), ["dnf -y remove dracut-sshd"])
+        self.assertNotIn(self.R.ETC_DEDICATED, runner.removed)  # keys stay unless asked
+        self.assertIn("is not kept", runner.reporter.stream.getvalue())
+
+    def test_rhel_purge_keys_takes_the_dedicated_keys_and_nothing_else(self):
+        b, runner = self._rhel()
+        b.apply_uninstall(purge_keys=True)
+        for path in (self.R.ETC_DEDICATED, self.R.ROOT_DEDICATED,
+                     "/etc/ssh/dracut_ssh_host_ed25519_key",
+                     "/etc/ssh/dracut_ssh_host_ed25519_key.pub"):
+            self.assertIn(path, runner.removed)
+        self.assertNotIn(self.R.ROOT_MAIN, runner.removed)
+        self.assertFalse(any("/ssh_host_" in p and "dracut" not in p for p in runner.removed))
+
+    def test_rhel_without_the_package_only_rebuilds(self):
+        b, runner = self._rhel(installed=False)
+        b.apply_uninstall(purge_keys=False)
+        self.assertEqual(runner.runs, [])
+
+    def test_debian_takes_ip_off_first_and_keeps_cryptsetup(self):
+        b, runner = self._debian(present={self.D.GRUB_DROPIN})
+        self.assertIsNone(b.apply_uninstall(purge_keys=False))
+        self.assertEqual(runner.events, [("remove", self.D.GRUB_DROPIN), ("run", "update-grub"),
+                                         ("run", "apt-get"), ("run", "update-initramfs")])
+        self.assertIn("apt-get -y remove dropbear-initramfs", runner.flat_runs())
+        # cryptsetup-initramfs asks for the passphrase at the console: it stays
+        self.assertFalse(any("cryptsetup" in c for c in runner.flat_runs()))
+        self.assertNotIn("/etc/dropbear/initramfs/authorized_keys", runner.removed)
+
+    def test_debian_without_drop_in_leaves_grub_alone(self):
+        b, runner = self._debian()
+        b.apply_uninstall(purge_keys=True)
+        self.assertNotIn("update-grub", runner.flat_runs())
+        self.assertIn("/etc/dropbear/initramfs/authorized_keys", runner.removed)
+
+    def test_clean_image_check(self):
+        rep = make_reporter()
+        rhel = luks.RhelBackend(os_info("almalinux", "rhel"), ImageRunner(rep, RHEL_LISTING), rep)
+        self.assertEqual(rhel.verify_image_clean("/boot/i.img"),
+                         ["sshd is still in the image", "authorized_keys is still in the image"])
+        clean = without(RHEL_LISTING, "usr/sbin/sshd", "authorized_keys")
+        rhel = luks.RhelBackend(os_info("almalinux", "rhel"), ImageRunner(rep, clean), rep)
+        self.assertEqual(rhel.verify_image_clean("/boot/i.img"), [])
+        deb = luks.DebianBackend(os_info("debian"), ImageRunner(rep, DEBIAN_LISTING), rep)
+        self.assertEqual(deb.verify_image_clean("/boot/i"), ["dropbear is still in the image"])
+        clean = without(DEBIAN_LISTING, "usr/sbin/dropbear")
+        deb = luks.DebianBackend(os_info("debian"), ImageRunner(rep, clean), rep)
+        self.assertEqual(deb.verify_image_clean("/boot/i"), [])
+
+    def _run(self, outcome, root=True):
+        b, runner = self._rhel()
+        runner.apply = True
+
+        def apply_uninstall(purge_keys):
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+        b.apply_uninstall = apply_uninstall
+        args = argparse.Namespace(apply=True, purge_keys=False, skip_space_check=False)
+        with mock.patch.object(luks, "is_root", return_value=root):
+            rc = luks.run_uninstall(b, runner, runner.reporter, b.os, args)
+        return rc, runner.reporter.stream.getvalue()
+
+    def test_run_uninstall_outcomes(self):
+        rc, text = self._run([("5.14.0-1.el9", "/boot/a.img", [])])
+        self.assertEqual(rc, 0)
+        self.assertIn("Remote unlock is removed", text)
+        rc, text = self._run([("5.14.0-1.el9", "/boot/a.img", ["sshd is still in the image"])])
+        self.assertEqual(rc, 1)
+        self.assertIn("/boot/a.img: sshd is still in the image", text)
+        rc, text = self._run(luks.OpError("command failed (rc=1): remove dracut-sshd"))
+        self.assertEqual(rc, 1)
+        self.assertIn("did not complete", text)
+        rc, text = self._run(OSError(30, "Read-only file system"))
+        self.assertEqual(rc, 1)
+        rc, text = self._run([], root=False)
+        self.assertEqual(rc, 1)
+        self.assertIn("root", text)
+
+    def test_parser(self):
+        args = luks.build_parser().parse_args(["uninstall", "--apply", "--purge-keys"])
+        self.assertEqual((args.command, args.apply, args.purge_keys),
+                         ("uninstall", True, True))
+        args = luks.build_parser().parse_args(["uninstall"])
+        self.assertFalse(args.apply)
+
+
 class SafeRebuildTests(unittest.TestCase):
     """RHEL: new images are built aside, checked, and only then swapped in.
     Real files in a temporary "/boot"; only dracut itself is simulated."""
@@ -1595,6 +1727,21 @@ class SafeRebuildTests(unittest.TestCase):
         self.b.rebuild_and_verify()
         self.assertFalse(os.path.exists(stale))
         self.assertTrue(os.path.exists(unrelated))  # not ours: left alone
+
+    def test_uninstall_rebuild_keeps_no_previous_image(self):
+        # after an install every kernel has a kept image holding the SSH setup
+        self.b.rebuild_and_verify()
+        kept = [image + self.b.IMAGE_PREVIOUS for _k, image in self.targets]
+        self.assertTrue(all(os.path.exists(p) for p in kept))
+        # the uninstall rebuild uses its own check and leaves none of them
+        seen = []
+        results = self.b.rebuild_and_verify(check=lambda image: seen.append(image) or [],
+                                            keep_previous=False)
+        self.assertEqual(len(results), 2)
+        self.assertEqual(len(seen), 2)
+        self.assertFalse(any(os.path.exists(p) for p in kept))
+        self.assertEqual(sorted(os.listdir(self.boot)),
+                         sorted(os.path.basename(i) for _k, i in self.targets))
 
     def test_space_estimate(self):
         b = luks.RhelBackend(os_info("almalinux", "rhel"), self.runner, self.rep)
