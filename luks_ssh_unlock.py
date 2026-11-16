@@ -1,46 +1,57 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 """
-luks-ssh-unlock - audit and configure remote LUKS unlocking over SSH in the
-initramfs, on RHEL-family and Debian-family Linux systems.
+luks-ssh-unlock - set up, check and remove remote LUKS unlocking over SSH in
+the initramfs, on RHEL-family and Debian-family Linux systems.
 
-This is ordinary headless-server administration. When a machine with an
-encrypted root (or other boot-critical) volume reboots, someone must type the
-LUKS passphrase before the system can continue. This tool puts a minimal SSH
-server into the initramfs so an operator can connect over the network and enter
-that passphrase, instead of needing physical console access.
+When a machine with an encrypted root volume reboots, someone has to type the
+LUKS passphrase before it can continue. This tool puts a small SSH server into
+the initramfs, so that an operator can connect over the network and enter the
+passphrase instead of standing at the console.
 
-It uses each distribution's *native* mechanism rather than forcing one tool
-everywhere (forcing dracut onto Ubuntu is exactly what broke earlier kits):
+Each distribution family is handled with its own, packaged mechanism:
 
-    RHEL family (RHEL, AlmaLinux, Rocky, CentOS Stream, Fedora, Oracle Linux):
-        dracut + dracut-sshd            -> OpenSSH server inside the initramfs
-    Debian family (Debian, Ubuntu, Mint, Pop!_OS, ...):
-        initramfs-tools + dropbear-initramfs + cryptsetup-initramfs
+    RHEL family (RHEL, AlmaLinux, Rocky, CentOS Stream, Fedora, Oracle Linux)
+        dracut + dracut-sshd: OpenSSH inside the initramfs
+    Debian family (Debian, Ubuntu, Mint, ...) with initramfs-tools
+        dropbear-initramfs + cryptsetup-initramfs: Dropbear inside the initramfs
 
-Design principles
------------------
-* `audit` is strictly read-only.
-* `install` is a dry-run by default; nothing is changed without `--apply`.
-* Every edited file is backed up first, and every change is idempotent.
-* A dedicated unlock key is used (never /root/.ssh/authorized_keys, which would
-  also grant root SSH to the running system).
-* A dedicated initramfs host key is used where the backend allows it, so the
-  system's private host keys are not copied into the unencrypted /boot.
-* Host-key verification is never disabled. The tool prints the initramfs host
-  key fingerprint so the operator can pin it.
-* Checks on the generated image are done by parsing command output in Python,
-  never `echo "$x" | grep -q` (which reports false misses under `set -o
-  pipefail`).
+Commands
+--------
+    audit      read-only report on an existing setup (exit 0, 1 or 2)
+    install    set it up; a dry run unless --apply is given
+    uninstall  remove it again; a dry run unless --apply is given
+    show       detection, paths and host key fingerprints
 
-No OS tests
------------
-This script was written without being run against a live install. Run `audit`
-first, then `install` (dry-run) to review the plan, and validate in a VM or on
-a snapshot before using it on a machine you cannot reach at the console.
+What install guarantees
+-----------------------
+* Nothing is changed without --apply, and a system the tool cannot handle is
+  refused before the first change.
+* Every value is validated before it is written; the files it writes are
+  sourced by a shell as root.
+* A file is backed up before it changes and left alone when it would not.
+* The unlock keys live in a dedicated file, never in root's authorized_keys.
+* The initramfs gets its own host key; the system's private host keys stay out
+  of the unencrypted /boot.
+* No existing initramfs image is overwritten in place. On the RHEL family a new
+  image is built next to the old one, checked, and only then swapped in.
+* The result is checked by content, for every bootable kernel: the SSH server,
+  the keys, the host key and the settings must be in the image. If they are
+  not, the command fails, and the settings it wrote are rolled back.
+* Host key checking is never switched off: the fingerprint and the known_hosts
+  line to pin are printed.
+
+Status
+------
+The logic is covered by tests that simulate both families, and the parts that
+only read have been run on AlmaLinux 9. `install --apply` has NOT yet been run
+on a real system. Run `audit`, read the plan of a dry-run `install`, and try it
+in a virtual machine or on a snapshot before relying on it for a machine you
+cannot reach at the console.
 
 Requires Python 3.6+ (standard library only).
 """
+
 
 import argparse
 import base64
@@ -62,7 +73,7 @@ if sys.version_info < (3, 6):
     sys.exit(1)
 
 PROG = "luks-ssh-unlock"
-VERSION = "1.0.0"
+VERSION = "0.9.0"
 DEFAULT_PORT = 2222
 # Marks the temporary and side files this tool creates next to managed files.
 MARK = "luks-ssh-unlock"
@@ -509,11 +520,6 @@ def parse_os_release(path="/etc/os-release"):
         val = val.strip().strip('"').strip("'")
         data[key.strip()] = val
     return data
-
-
-def cidr_to_netmask(prefix):
-    net = ipaddress.ip_network("0.0.0.0/%d" % int(prefix), strict=False)
-    return str(net.netmask)
 
 
 def build_ip_cmdline(iface_addr, gateway, interface, dhcp):
@@ -1402,9 +1408,15 @@ class RhelBackend(Backend):
         return self.rebuild_and_verify(check=self.verify_image_clean, keep_previous=False)
 
     def after_install_notes(self):
-        return ["The images that were replaced are kept in /boot as *%s; delete "
-                "them once a reboot with a remote unlock has worked."
-                % self.IMAGE_PREVIOUS]
+        notes = ["The images that were replaced are kept in /boot as *%s; delete "
+                 "them once a reboot with a remote unlock has worked."
+                 % self.IMAGE_PREVIOUS]
+        if self.configured_cmdline():
+            notes.append("The initramfs brings the network up with the settings above, "
+                         "and the running system may keep that connection. Give it the "
+                         "address the system itself uses, and look at the network "
+                         "after the first reboot.")
+        return notes
 
     def default_kernel(self):
         rc, so, _ = self.runner.read(["grubby", "--default-kernel"])
@@ -1701,6 +1713,13 @@ class DebianBackend(Backend):
     def no_network_note(self):
         return ("--no-network: ip= is not managed here; without it on the kernel "
                 "command line the initramfs uses DHCP on every interface")
+
+    def after_install_notes(self):
+        if not self.configured_cmdline():
+            return []
+        return ["ip= is now on the kernel command line. Where cloud-init configures "
+                "the network it may take that for the running system as well: look "
+                "at the network after the first reboot."]
 
     def rebuild_initramfs(self):
         # update-initramfs replaces each image only after the new one was
@@ -2289,18 +2308,27 @@ def run_uninstall(backend, runner, reporter, os_info, args):
 def run_show(backend, runner, reporter, os_info):
     reporter.section("Status")
     reporter.out("  system      : %s" % os_info.pretty)
-    reporter.out("  family      : %s" % os_info.family)
     reporter.out("  backend     : %s" % backend.pretty)
+    blockers = backend.blockers(None)
+    reporter.out("  supported   : %s" % ("yes" if not blockers else "no"))
+    for msg in blockers:
+        reporter.out("                %s" % msg)
     luks, detail = detect_luks(runner)
     reporter.out("  luks        : %s (%s)" % ("yes" if luks else "no", detail))
     missing = backend.missing_packages()
     reporter.out("  packages    : %s"
                  % ("all installed" if not missing else "missing " + ", ".join(missing)))
-    reporter.out("  unlock key  : %s" % backend.authorized_keys_path())
-    reporter.out("  cmdline     : %s" % (backend.configured_cmdline() or "(not configured)"))
-    reporter.section("Host key fingerprints")
-    for label, fp in backend.host_key_fingerprints():
-        reporter.out("  %-28s %s" % (label + ":", fp))
+    reporter.out("  unlock keys : %s" % backend.authorized_keys_path())
+    reporter.out("  network     : %s" % (backend.configured_cmdline() or "ip= not managed here"))
+    port = backend.configured_port()
+    reporter.out("  ssh port    : %s" % (port if port is not None else "22 (none configured)"))
+    default = backend.default_kernel()
+    for kver, image in backend.images():
+        reporter.out("  image       : %s%s" % (image, "  (boots by default)"
+                                               if kver == default else ""))
+    reporter.section("Host key the initramfs presents")
+    for label, text in backend.host_key_fingerprints():
+        reporter.out("  %s: %s" % (label, text))
     return 0
 
 
@@ -2320,10 +2348,17 @@ def build_parser():
 
     p = argparse.ArgumentParser(
         prog=PROG,
-        description="Audit and configure remote LUKS unlocking over SSH in the "
-                    "initramfs (RHEL and Debian families).",
-        epilog="This tool was written without live OS testing. Audit is "
-               "read-only; install is a dry-run unless --apply is given.")
+        description="Set up, check and remove remote LUKS unlocking over SSH in "
+                    "the initramfs (RHEL and Debian families).",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="exit status:\n"
+               "  audit      0 nothing to do, 1 warnings, 2 a remote unlock would fail\n"
+               "  install    0 done (or dry run), 1 refused or failed (settings rolled back)\n"
+               "  uninstall  0 done (or dry run), 1 failed\n"
+               "  any        3 unsupported distribution\n\n"
+               "install and uninstall change nothing unless --apply is given. "
+               "install --apply has not\nyet been run on a real system: try it in "
+               "a virtual machine or on a snapshot first.")
     p.add_argument("--version", action="version",
                    version="%s %s" % (PROG, VERSION))
     p.add_argument("--no-color", action="store_true", help="disable coloured output")

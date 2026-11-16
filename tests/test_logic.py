@@ -1,28 +1,29 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: MIT
 """
-Offline, simulation-based tests for luks_ssh_unlock.
+Offline tests for luks_ssh_unlock.
 
-These import the real module and drive its own code through every
-distribution branch without installing anything, without root, and without
-network or disk cost. They do this by:
+They import the real module and drive its code through both distribution
+families without installing anything, without root and without network:
 
-  * constructing OsInfo from simulated /etc/os-release contents,
-  * feeding backends a recording Runner whose reads return canned command
-    output and whose writes/commands are captured instead of executed, and
-  * patching the few filesystem probes (glob / os.path) where needed.
+  * OsInfo is built from simulated /etc/os-release contents;
+  * backends get a recording Runner, whose reads return canned command output
+    and whose writes and commands are captured instead of executed;
+  * the code that really touches files (atomic writes, backups, rollback, the
+    build-aside-and-swap of initramfs images) runs on real files in temporary
+    directories, with only the external builder simulated;
+  * image checks run on listings in the format the real tools print.
 
-What they DO cover: distribution -> family -> backend selection; the exact
-files and commands each backend would produce (dracut.conf.d, dropbear.conf,
-grub.d drop-in, authorized_keys, package installs, initramfs rebuild); the
-dracut network-module auto-pick that avoids dracut's exit-1 failure; ip=
-construction; and input validation.
+Covered: backend selection and the refusals before any change; the exact files
+and commands each backend produces and their order; input validation; key
+parsing; image verification; the rebuild, rollback and uninstall paths; the
+audit's verdicts.
 
-What they do NOT cover (impossible without a real target + reboot): that apt
-and update-initramfs actually build a working image, and that a machine boots
-and accepts the SSH unlock. Do that on a throwaway VM.
+Not covered, and not coverable without a real target and a reboot: that dnf,
+apt, dracut and update-initramfs build a working image, and that a machine
+then boots and accepts the unlock. That needs a throwaway virtual machine.
 
-Run:  python3 tests/test_logic.py -v
+Run:  python3 tests/test_logic.py
 """
 import argparse
 import glob
@@ -169,13 +170,6 @@ class DetectionTests(unittest.TestCase):
 
 
 class HelperTests(unittest.TestCase):
-    def test_cidr_to_netmask(self):
-        self.assertEqual(luks.cidr_to_netmask(24), "255.255.255.0")
-        self.assertEqual(luks.cidr_to_netmask(32), "255.255.255.255")
-        self.assertEqual(luks.cidr_to_netmask(16), "255.255.0.0")
-        self.assertEqual(luks.cidr_to_netmask(8), "255.0.0.0")
-        self.assertEqual(luks.cidr_to_netmask(29), "255.255.255.248")
-
     def test_build_ip_static(self):
         import ipaddress
         addr = ipaddress.ip_interface("10.0.0.50/24")
@@ -877,6 +871,41 @@ class OutputStreamTests(unittest.TestCase):
         payload = json.loads(out.getvalue())
         self.assertEqual(payload["tool"], luks.PROG)
         self.assertIn("$ rpm -q", err.getvalue())
+
+    def test_help_documents_commands_and_exit_status(self):
+        text = luks.build_parser().format_help()
+        for word in ("audit", "install", "uninstall", "show", "exit status",
+                     "2 a remote unlock would fail", "3 unsupported distribution"):
+            self.assertIn(word, text)
+
+    def test_show_reports_the_setup(self):
+        rep = make_reporter()
+        runner = RecordingRunner(rep, {"lsblk": (0, "crypto_LUKS\n", "")})
+        b = stub_system(luks.RhelBackend(os_info("almalinux", "rhel"), runner, rep))
+        b.missing_packages = lambda: []
+        b.configured_cmdline = lambda: "ip=dhcp"
+        b.configured_port = lambda: 2222
+        b.default_kernel = lambda: "5.14.0-1.el9.x86_64"
+        b.host_public_keys = lambda: [("initramfs host key", ALICE, None)]
+        with mock.patch.object(luks, "path_state", return_value="missing"):
+            self.assertEqual(luks.run_show(b, runner, rep, b.os), 0)
+        text = rep.stream.getvalue()
+        for expected in ("supported   : yes", "ip=dhcp", "ssh port    : 2222",
+                         "initramfs-5.14.0-1.el9.x86_64.img  (boots by default)",
+                         "SHA256:rXQzOcDqgcJZyV2+y5c+lbBA9kKHfDAA81myUOje7+Q (ssh-ed25519)"):
+            self.assertIn(expected, text)
+
+    def test_after_install_notes(self):
+        rep = make_reporter()
+        rhel = luks.RhelBackend(os_info("almalinux", "rhel"), RecordingRunner(rep), rep)
+        deb = luks.DebianBackend(os_info("debian"), RecordingRunner(rep), rep)
+        rhel.configured_cmdline = deb.configured_cmdline = lambda: None
+        self.assertEqual(len(rhel.after_install_notes()), 1)
+        self.assertIn("kept in /boot", rhel.after_install_notes()[0])
+        self.assertEqual(deb.after_install_notes(), [])
+        rhel.configured_cmdline = deb.configured_cmdline = lambda: "ip=dhcp"
+        self.assertEqual(len(rhel.after_install_notes()), 2)
+        self.assertIn("cloud-init", deb.after_install_notes()[0])
 
 
 # The host key generated for these tests and the fingerprint ssh-keygen -lf
