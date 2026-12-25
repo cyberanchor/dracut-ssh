@@ -17,7 +17,6 @@
 ![RHEL family](https://img.shields.io/badge/RHEL_family-dracut--sshd-EE0000?logo=redhat&logoColor=white&style=flat-square)
 ![Debian family](https://img.shields.io/badge/Debian_family-dropbear--initramfs-A81D33?logo=debian&logoColor=white&style=flat-square)
 [![License: MIT](https://img.shields.io/badge/license-MIT-lightgrey?style=flat-square)](LICENSE)
-[![Donate: XMR](https://img.shields.io/badge/donate-XMR-FF6600?logo=monero&logoColor=white&style=flat-square)](#donate)
 
 </div>
 
@@ -171,14 +170,6 @@ What no test here can show: that a machine boots and accepts the unlock. That ne
 ```
 luks_ssh_unlock.py     the tool
 tests/test_logic.py    the tests
-```
-
-## Donate
-
-Support this project with Monero (XMR):
-
-```
-4BEb8AUfSwQbGaHSVnBn2sMkFsYvrA6Eq4UyEf3JtcEZJd9eSm96YiZZwMWunKq6fUZSuAomwY4P835ybppBxi3NRY2ncMY
 ```
 
 ## Contributors
